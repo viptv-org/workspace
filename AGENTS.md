@@ -22,6 +22,24 @@ setup.sh, update.sh, run.sh) are the shared notes and tooling.
 `web`, `desktop`, `tauri-video-plugin`, `android` and `roku`
 are archived clients: don't change them or keep their docs in sync.
 
+## Build caches in linked worktrees
+
+Run the build from the linked checkout. Share Gradle's user home, Cargo's registry
+and Git downloads, and the sccache object store. Keep Cargo target directories
+and Gradle project outputs local to each worktree. The main backend checkout's
+ignored Cargo config contains an absolute target directory, so copying it into
+another checkout would make their outputs collide.
+
+On the Xeon, the workspace and the backend worktree parent `/tmp/viptv-wt`
+have a host-local Cargo configuration for sccache. An arbitrary checkout
+outside both trees can use `RUSTC_WRAPPER=sccache` with the same
+`SCCACHE_DIR` as the host. Check reuse with `sccache --show-stats` before
+and after a build. Use `cargo +1.98.0` for the backend.
+
+For Android edit loops see the app repository's `AGENTS.md`. Hosted runners
+use the caches restored by each repository's workflow. Check the Android
+release job summary for exact native cache hits and phase timings.
+
 ## Checks
 
 `./run.sh <repo>` wraps these. Under `/work` agents run targeted tests, each PR's
