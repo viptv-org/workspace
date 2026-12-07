@@ -140,7 +140,9 @@ above starts it, or run the repo's `-batch-gate.sh` by hand when you need it
 sooner:
 
 - `app`: `scripts/agents/app-batch-gate.sh` runs the full suite, the web
-  compile and the release APK; a gradle run that fails on a Kotlin incremental
+  compile and the release APK in its own worktree detached at the tested
+  commit, then builds the published APK and web app from that worktree
+  (`GATE_DRY_RUN=1` prints the SHA it would build); a gradle run that fails on a Kotlin incremental
   cache fault is rerun once with the clone's `build/kotlin` caches deleted, its
   fault log kept as `<log>-cache-fault.log`. `backend`:
   `scripts/agents/backend-batch-gate.sh`
