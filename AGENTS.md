@@ -105,3 +105,9 @@ commits to `main`, so `main` always builds. Subagents read
   bash. Redirect noisy output to a file and read it back.
 - Docker needs `sudo` (passwordless).
 - Scripts here are plain bash; on Windows use Git Bash or WSL2.
+
+## Physical Roku and beta deployment
+
+Read the host-local `../.local-device-testing.md` before device or deployment work.
+It points to private Tailconnect SSH, Dokploy target/rollback and physical-device
+verification notes. Keep credentials and private endpoints out of tracked files.
