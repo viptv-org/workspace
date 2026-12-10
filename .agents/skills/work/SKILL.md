@@ -139,15 +139,19 @@ landed (about every 30–60 minutes while merges land), on `edge` — the timer
 above starts it, or run the repo's `-batch-gate.sh` by hand when you need it
 sooner:
 
-- `app`: `scripts/agents/app-batch-gate.sh` runs the full suite, the web
-  compile and the release APK in its own worktree detached at the tested
-  commit, then builds the published APK and web app from that worktree
-  (`GATE_DRY_RUN=1` prints the SHA it would build); a gradle run that fails on a Kotlin incremental
+- the suite is the CI check (`app checks`, `backend checks`) on the exact
+  `edge` SHA: green skips the local suite, red is RED, a running check is
+  waited for (up to an hour, then `exit 5`: rerun later), and only a SHA with
+  no result (none, or cancelled) runs the suite locally. `GATE_DRY_RUN=1`
+  prints the SHA and the CI verdict;
+- `app`: `scripts/agents/app-batch-gate.sh` builds the release APK in its own
+  worktree detached at the tested commit, then the published APK and web app
+  from that worktree; a gradle run that fails on a Kotlin incremental
   cache fault is rerun once with the clone's `build/kotlin` caches deleted, its
   fault log kept as `<log>-cache-fault.log`. `backend`:
-  `scripts/agents/backend-batch-gate.sh`
-  runs the engine sync check, the full suite and the `live-runtime` compile,
-  in its own worktree;
+  `scripts/agents/backend-batch-gate.sh` promotes on a green check; its local
+  fallback runs the engine sync check, the full suite and the `live-runtime`
+  compile in its own worktree;
 - each run writes its logs to its own `/tmp/viptv-gate-logs/<repo>/<time>-<sha>/`
   directory and prints it as `logs <dir>`: tail that, and quote from it. One gate
   per repo runs at a time; an overlapping run refuses with `exit 4` and names the

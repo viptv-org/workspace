@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # Batch gate for viptv-org/backend (/work step 5). PRs merge unbuilt into edge;
-# this runs the documented checks once on edge in its own worktree (the main
-# clone stays on main for the dev instance). Green -> promote edge to main
-# (fast-forward, closing the promoted PRs' issues). Red -> main is untouched.
+# this gates edge's head commit in its own worktree (the main clone stays on
+# main for the dev instance). The checks are GitHub Actions' "backend checks"
+# run on that exact SHA: red -> RED; still running -> wait (lib/gate-ci.sh); no
+# result -> run them here. Green -> promote edge to main (fast-forward, closing
+# the promoted PRs' issues). Red -> main is untouched.
 # Logs go to a per-run directory, printed as "logs <dir>"; a second backend gate
-# refuses while one runs.
+# refuses while one runs. GATE_DRY_RUN=1 prints the SHA and the CI verdict
+# without waiting, and stops.
 set -o pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
 . "$here/lib/gate-run.sh"
+. "$here/lib/gate-ci.sh"
 branch=${GATE_BRANCH:-edge}
 wt=/tmp/viptv-wt/gate-backend/backend   # outside the workspace: Zeron port probes break backend tests there
 gate_lock backend || exit
@@ -16,6 +20,20 @@ cd "$ORG_ROOT/backend" && git fetch -q origin || exit 2
 if [ -d "$wt" ]; then git -C "$wt" checkout -q --detach "origin/$branch" || exit 2
 else mkdir -p "$(dirname "$wt")" && git worktree add -q --detach "$wt" "origin/$branch" || exit 2; fi
 cd "$wt"; sha=$(git rev-parse HEAD); rev=${sha:0:7}
+if [ -n "${GATE_DRY_RUN:-}" ]; then
+    GATE_CI_WAIT=0 gate_ci viptv-org/backend "backend checks" "$sha" "$wt"
+    echo "dry run: would gate $branch $sha in $wt (CI backend checks: $GATE_CI $GATE_CI_URL)"
+    exit 0
+fi
+gate_ci viptv-org/backend "backend checks" "$sha" "$wt"
+case $GATE_CI in
+    failure) echo "RED $rev: backend checks failed on CI ($GATE_CI_URL)"; exit 1 ;;
+    pending) echo "gate backend $branch $rev: backend checks still running on CI ($GATE_CI_URL); main untouched, rerun the gate once it finishes"; exit 5 ;;
+    success)
+        echo "GREEN $rev: backend checks green on CI ($GATE_CI_URL)"
+        "$WS_ROOT/scripts/agents/promote.sh" backend "$sha" || { echo "Promote failed: main not moved"; exit 3; }
+        exit 0 ;;
+esac
 gate_logs backend "$sha" || exit 2
 run=$GATE_LOG_DIR
 "$WS_ROOT/scripts/agents/lib/prune-targets.sh" || true
