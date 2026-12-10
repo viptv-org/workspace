@@ -47,6 +47,10 @@ suite.
   them); backend and core `cargo test --no-run` for the touched crate. Wait for
   a heavy.sh slot rather than skipping this.
 - Gradle runs with `--max-workers=1 -Dorg.gradle.daemon.idletimeout=900000`.
+- App edit loop: `heavy.sh bash tools/dev-build.sh test --max-workers=1
+  -Dorg.gradle.daemon.idletimeout=900000 --tests '<class>'`. It compiles
+  incrementally and with the configuration cache (about 20 s per edit instead
+  of 2-3 minutes) and stays in heavy.sh's slot.
   Backend builds use `CARGO_TARGET_DIR=/srv/fast/rust-target-backend-<issue>`.
 - Never run `gradlew --stop` or kill Gradle daemons: they are shared with other agents and the batch gate.
 - Don't poll a build with repeated tool calls: each call re-sends your whole
