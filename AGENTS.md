@@ -43,7 +43,8 @@ release job summary for exact native cache hits and phase timings.
 ## Checks
 
 `./run.sh <repo>` wraps these. Under `/work` agents run targeted tests, each PR's
-GitHub Actions check runs the full suite, and the batch gate reruns it on `edge`.
+GitHub Actions check runs the full suite, and the batch gate requires that
+check green on the exact `edge` commit.
 
 | Repo | Checks |
 |---|---|
