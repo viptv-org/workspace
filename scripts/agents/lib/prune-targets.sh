@@ -20,16 +20,18 @@ prune_targets() {
     [ -d "$target_root" ] || { echo "prune: $target_root not found" >&2; return 0; }
 
     local -A aliases
-    aliases[backend]=backend
-    aliases[app]=app
-    aliases[core]=core
-    aliases[design]=design
     aliases[playback-gateway]="playback-gateway pg"
-    aliases[workspace]=workspace
+
+    local -a repos=(workspace)
+    local d
+    for d in "$org_root"/*/; do
+        d=${d%/}
+        { [ -d "$d/.git" ] || [ -f "$d/.git" ]; } && repos+=("$(basename "$d")")
+    done
 
     local -A protected
     local repo main top
-    for repo in backend app core design playback-gateway workspace; do
+    for repo in "${repos[@]}"; do
         if [ "$repo" = workspace ]; then main=$ws_root; else main=$org_root/$repo; fi
         { [ -d "$main/.git" ] || [ -f "$main/.git" ]; } || continue
         top=$(git -C "$main" rev-parse --show-toplevel 2>/dev/null) || continue
@@ -39,7 +41,7 @@ prune_targets() {
             base=$(basename "$(dirname "$wt")")
             n=${base#"$repo-"}
             if [ "$n" != "$base" ] && [[ "$n" =~ ^[0-9]+$ ]]; then
-                for a in ${aliases[$repo]}; do
+                for a in ${aliases[$repo]:-$repo}; do
                     protected["rust-target-$a-$n"]=1
                 done
             fi
