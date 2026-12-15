@@ -160,9 +160,15 @@ sooner:
   `scripts/agents/promote.sh`, which fast-forwards `main` to the tested commit
   and closes the issues the promoted PRs name. Then, without asking: for
   `app`, install the APK on the TV emulator and rebuild the web app from
-  `main`; for `backend`, back up the dev database, rebuild and restart the
-  dev backend from `main`, and check its health. The commands live in the
-  ignored `.kmp-dev/`. Only promoted green builds reach devices;
+  `main` (commands in the ignored `.kmp-dev/`). The backend gate releases
+  the dev instance itself (`scripts/agents/dev-gateway.sh release`): it
+  rebuilds the dev gateway when playback-gateway `main` is ahead, runs the
+  backend's gateway contract test against it, and only then backs up the dev
+  database and rebuilds and restarts the dev backend; check its health
+  afterwards. `exit 6` (`DEV HELD`) means `main` is promoted but the dev
+  instance was not updated: its `DRIFT` line names the gateway mismatch, so
+  fix the gateway or backend before rerunning `dev-gateway.sh release`. Only
+  promoted green builds reach devices;
 - **red**: find the culprit PR from the compile error or failing test and
   send the gate's failure output (the failing test, its assertion and stack,
   or the compile error) back to that issue's agent: the same chat if it
