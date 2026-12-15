@@ -6,8 +6,11 @@
 # result -> run them here. Green -> promote edge to main (fast-forward, closing
 # the promoted PRs' issues). Red -> main is untouched.
 # Logs go to a per-run directory, printed as "logs <dir>"; a second backend gate
-# refuses while one runs. GATE_DRY_RUN=1 prints the SHA and the CI verdict
-# without waiting, and stops.
+# refuses while one runs. After a promotion, dev-gateway.sh release brings the
+# dev gateway to playback-gateway main, checks it against the promoted backend
+# and only then updates the dev backend; if that fails main stays promoted and
+# the gate exits 6. GATE_DRY_RUN=1 prints the SHA, the CI verdict and what the
+# dev release would do, without waiting, and stops.
 set -o pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
@@ -16,6 +19,10 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 branch=${GATE_BRANCH:-edge}
 wt=/tmp/viptv-wt/gate-backend/backend   # outside the workspace: Zeron port probes break backend tests there
 gate_lock backend || exit
+release_dev() {
+    "$WS_ROOT/scripts/agents/dev-gateway.sh" release "$wt" 8>&- || { echo "DEV HELD ${sha:0:7}: main promoted, dev not updated"; exit 6; }
+    exit 0
+}
 cd "$ORG_ROOT/backend" && git fetch -q origin || exit 2
 if [ -d "$wt" ]; then git -C "$wt" checkout -q --detach "origin/$branch" || exit 2
 else mkdir -p "$(dirname "$wt")" && git worktree add -q --detach "$wt" "origin/$branch" || exit 2; fi
@@ -23,6 +30,7 @@ cd "$wt"; sha=$(git rev-parse HEAD); rev=${sha:0:7}
 if [ -n "${GATE_DRY_RUN:-}" ]; then
     GATE_CI_WAIT=0 gate_ci viptv-org/backend "backend checks" "$sha" "$wt"
     echo "dry run: would gate $branch $sha in $wt (CI backend checks: $GATE_CI $GATE_CI_URL)"
+    "$WS_ROOT/scripts/agents/dev-gateway.sh" release "$wt"
     exit 0
 fi
 gate_ci viptv-org/backend "backend checks" "$sha" "$wt"
@@ -32,7 +40,7 @@ case $GATE_CI in
     success)
         echo "GREEN $rev: backend checks green on CI ($GATE_CI_URL)"
         "$WS_ROOT/scripts/agents/promote.sh" backend "$sha" || { echo "Promote failed: main not moved"; exit 3; }
-        exit 0 ;;
+        release_dev ;;
 esac
 gate_logs backend "$sha" || exit 2
 run=$GATE_LOG_DIR
@@ -46,3 +54,4 @@ grep -E '^test result:' "$run/test.log" | awk '{p+=$4; f+=$6} END {print "passed
 [ $code = 0 ] || { echo "RED $rev: cargo test or live-runtime tests failed (see $run/test.log)"; grep -E '^test .* FAILED|^error' "$run/test.log" | head -10; exit 1; }
 echo "GREEN $rev"
 "$WS_ROOT/scripts/agents/promote.sh" backend "$sha" || { echo "Promote failed: main not moved"; exit 3; }
+release_dev
