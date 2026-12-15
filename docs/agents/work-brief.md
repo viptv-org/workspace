@@ -51,7 +51,9 @@ suite.
   -Dorg.gradle.daemon.idletimeout=900000 --tests '<class>'`. It compiles
   incrementally and with the configuration cache (about 20 s per edit instead
   of 2-3 minutes) and stays in heavy.sh's slot.
-  Backend builds use `CARGO_TARGET_DIR=/srv/fast/rust-target-backend-<issue>`.
+  Rust builds use the shared `CARGO_TARGET_DIR=/srv/fast/rust-target-viptv`
+  with `CARGO_INCREMENTAL=0`, always through heavy.sh: it touches your
+  worktree's sources when the dir last built another worktree.
 - Never run `gradlew --stop` or kill Gradle daemons: they are shared with other agents and the batch gate.
 - Don't poll a build with repeated tool calls: each call re-sends your whole
   context. Run it in the foreground, or wait inside one call

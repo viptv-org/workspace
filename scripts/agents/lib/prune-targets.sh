@@ -3,7 +3,8 @@
 # shared incremental cache when the disk is over the threshold. Source this file
 # and call prune_targets, or run it directly. A dir is removed only when no live
 # git worktree owns it and no process has it open; rust-target-*-gate caches are
-# always kept because the gate worktree lives in /tmp and clears on reboot.
+# always kept because the gate worktree lives in /tmp and clears on reboot, and
+# rust-target-viptv is the agents' shared dir.
 #
 # Overrides for tests and alternate layouts:
 #   PRUNE_TARGET_ROOT        build cache root (default /srv/fast)
@@ -66,7 +67,7 @@ prune_targets() {
         [ -e "$dir" ] || continue
         [ -d "$dir" ] || continue
         name=$(basename "$dir")
-        case "$name" in *-gate) continue ;; esac
+        case "$name" in *-gate|rust-target-viptv) continue ;; esac
         [ -n "${protected[$name]:-}" ] && continue
         if in_use "$dir"; then
             echo "prune: keep $name (in use)"
