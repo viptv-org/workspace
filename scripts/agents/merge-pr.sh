@@ -19,7 +19,15 @@ wt=$(git worktree list --porcelain | awk -v b="refs/heads/$branch" '/^worktree /
 case $wt in
     "$ORG_ROOT"/.worktrees/?*/"$repo"|/tmp/viptv-wt/?*/"$repo")
         timeout 110 git worktree remove --force "$wt" || true
-        rm -rf -- "$(dirname "$wt")" ;;
+        parent=$(dirname "$wt")
+        if [ -n "$(find "$parent" -mindepth 2 -maxdepth 2 -name .git 2>/dev/null)" ]; then
+            echo "left $parent: it holds another worktree" >&2
+        else
+            case ${parent##*/} in
+                "$repo"-*) rm -rf -- "$parent" ;;
+                *) rmdir -- "$parent" 2>/dev/null || true ;;
+            esac
+        fi ;;
     "$ORG_ROOT"/.worktrees/?*)
         timeout 110 git worktree remove --force "$wt" || true ;;
     "") ;;
