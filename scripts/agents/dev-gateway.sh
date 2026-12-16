@@ -40,6 +40,12 @@ running() {
     [ -n "$("${docker[@]}" ps -q --filter "label=com.docker.compose.project=$project" \
         --filter label=com.docker.compose.service=gateway --filter status=running)" ]
 }
+# compose.yaml sets no restart policy; a recreated container comes up with "no".
+keep_restarting() {
+    local id
+    id=$(container)
+    [ -n "$id" ] && "${docker[@]}" update --restart unless-stopped "$id" >/dev/null
+}
 fetch_main() {
     git -C "$checkout" fetch -q origin main || { echo "gateway: fetch failed in $checkout" >&2; return 2; }
     git -C "$checkout" rev-parse origin/main
@@ -54,6 +60,7 @@ cmd_sync() {
         [ -n "$dry" ] && { echo "dry run: gateway ${have:0:7} is current but stopped; would start it"; return 0; }
         [ -r "$state/env" ] || { echo "gateway: no compose env file at $state/env" >&2; return 2; }
         compose up -d > "$state/up.log" 2>&1 || { echo "gateway: start failed (see $state/up.log)"; return 1; }
+        keep_restarting || echo "gateway: could not set restart policy" >&2
         echo "gateway started ${have:0:7}"
         return 0
     fi
@@ -72,6 +79,7 @@ cmd_sync() {
         return 1
     fi
     printf '%s\n' "$want" > "$state/REVISION"
+    keep_restarting || echo "gateway: could not set restart policy" >&2
     echo "gateway deployed ${want:0:7}"
 }
 

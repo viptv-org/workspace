@@ -74,6 +74,7 @@ run sync
 [ "$(head_of)" = "$c2" ] || fail "sync did not fast-forward the clone to main"
 grep -q 'up -d --build' "$FAKE_LOG" || fail "sync did not rebuild: $(cat "$FAKE_LOG")"
 [ "$(cat "$state/REVISION")" = "$c2" ] || fail "sync did not record the deployed revision"
+grep -q "^update --restart unless-stopped container-id$" "$FAKE_LOG" || fail "a rebuilt gateway kept restart policy no: $(cat "$FAKE_LOG")"
 
 echo "sync when current:"
 run sync
@@ -84,6 +85,7 @@ echo "sync when current but stopped:"
 FAKE_RUNNING=0 run sync
 grep -q "^compose .* up -d$" "$FAKE_LOG" || fail "a stopped gateway was not started: $(cat "$FAKE_LOG")"
 grep -q -- '--build' "$FAKE_LOG" && fail "starting a stopped current gateway rebuilt it"
+grep -q "^update --restart unless-stopped container-id$" "$FAKE_LOG" || fail "a restarted gateway kept restart policy no: $(cat "$FAKE_LOG")"
 
 echo "a failed build keeps the deployed revision:"
 c3=$(commit c3)
