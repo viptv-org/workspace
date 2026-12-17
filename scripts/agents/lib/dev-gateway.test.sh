@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Checks dev-gateway.sh against scratch git repos and a fake docker: sync
-# rebuilds only when playback-gateway main is ahead of the deployed revision,
-# starts a stopped gateway, keeps the old revision when a build fails and never
+# Checks dev-gateway.sh against scratch git repos, a fake k8s-dev.sh and a fake
+# docker: sync rolls out only when playback-gateway main is ahead of the
+# deployed revision, starts a stopped gateway, keeps the old revision when a build fails and never
 # moves anything in a dry run; check refuses a gateway behind main or behind the
 # backend's pin and runs the backend's contract test on the deployed image;
 # release updates the dev backend only after a passing check; and the backend
@@ -29,18 +29,23 @@ git -C "$tmp/seed" checkout -q main
 state=$tmp/state
 mkdir -p "$state" "$tmp/bin"
 echo API_KEY=x > "$state/env"
+cat > "$tmp/bin/k8s" <<'EOF'
+#!/usr/bin/env bash
+echo "k8s $*" >> "$FAKE_LOG"
+case "$1" in
+    ready) [ "${FAKE_RUNNING:-1}" = 1 ] ;;
+    deploy-gateway) [ -z "${FAKE_BUILD_FAIL:-}" ] ;;
+    gateway-image) echo sha256:0123456789abcdef0123 ;;
+esac
+EOF
 cat > "$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$FAKE_LOG"
 case "$*" in
-    *"status=running"*) [ "${FAKE_RUNNING:-1}" = 1 ] && echo running-id ;;
-    "ps -a -q"*) echo container-id ;;
-    "inspect -f"*) echo sha256:0123456789abcdef0123 ;;
-    compose*--build*) [ -z "${FAKE_BUILD_FAIL:-}" ] ;;
     contract*) [ -z "${FAKE_CONTRACT_FAIL:-}" ] ;;
 esac
 EOF
-chmod +x "$tmp/bin/docker"
+chmod +x "$tmp/bin/k8s" "$tmp/bin/docker"
 
 backend=$tmp/backend
 mkdir -p "$backend/server/shared" "$backend/scripts"
@@ -56,7 +61,7 @@ EOF
 chmod +x "$tmp/update"
 
 export FAKE_LOG=$tmp/docker.log VIPTV_HEAVY_SLOT=test DEV_GATEWAY_CHECKOUT=$tmp/gateway DEV_GATEWAY_STATE=$state \
-    DEV_GATEWAY_DOCKER=$tmp/bin/docker DEV_BACKEND_UPDATE=$tmp/update
+    DEV_GATEWAY_K8S=$tmp/bin/k8s DEV_GATEWAY_DOCKER=$tmp/bin/docker DEV_BACKEND_UPDATE=$tmp/update
 run() { : > "$FAKE_LOG"; out=$(timeout 30 "$script" "$@" 2>&1); code=$?; }
 head_of() { git -C "$tmp/gateway" rev-parse HEAD; }
 
@@ -65,27 +70,25 @@ GATE_DRY_RUN=1 run sync
 [ $code = 0 ] || fail "dry-run sync exited $code: $out"
 grep -q 'would fast-forward' <<<"$out" || fail "dry-run sync did not say what it would do: $out"
 [ "$(head_of)" = "$c1" ] || fail "dry-run sync moved the gateway clone"
-[ ! -s "$FAKE_LOG" ] || fail "dry-run sync called docker: $(cat "$FAKE_LOG")"
+grep -v '^k8s ready' "$FAKE_LOG" | grep -q . && fail "dry-run sync changed the cluster: $(cat "$FAKE_LOG")"
 [ ! -e "$state/REVISION" ] || fail "dry-run sync wrote a revision"
 
 echo "sync builds when main is ahead:"
 run sync
 [ $code = 0 ] || fail "sync exited $code: $out"
 [ "$(head_of)" = "$c2" ] || fail "sync did not fast-forward the clone to main"
-grep -q 'up -d --build' "$FAKE_LOG" || fail "sync did not rebuild: $(cat "$FAKE_LOG")"
+grep -q "^k8s deploy-gateway $tmp/gateway $c2$" "$FAKE_LOG" || fail "sync did not roll out main: $(cat "$FAKE_LOG")"
 [ "$(cat "$state/REVISION")" = "$c2" ] || fail "sync did not record the deployed revision"
-grep -q "^update --restart unless-stopped container-id$" "$FAKE_LOG" || fail "a rebuilt gateway kept restart policy no: $(cat "$FAKE_LOG")"
 
 echo "sync when current:"
 run sync
 grep -q "gateway current" <<<"$out" || fail "a current gateway was not reported current: $out"
-grep -q "^compose" "$FAKE_LOG" && fail "a current running gateway was rebuilt or restarted: $(cat "$FAKE_LOG")"
+grep -qE "^k8s (deploy|apply|restart)" "$FAKE_LOG" && fail "a current running gateway was rebuilt or restarted: $(cat "$FAKE_LOG")"
 
 echo "sync when current but stopped:"
 FAKE_RUNNING=0 run sync
-grep -q "^compose .* up -d$" "$FAKE_LOG" || fail "a stopped gateway was not started: $(cat "$FAKE_LOG")"
-grep -q -- '--build' "$FAKE_LOG" && fail "starting a stopped current gateway rebuilt it"
-grep -q "^update --restart unless-stopped container-id$" "$FAKE_LOG" || fail "a restarted gateway kept restart policy no: $(cat "$FAKE_LOG")"
+grep -q "^k8s apply$" "$FAKE_LOG" && grep -q "^k8s restart gateway$" "$FAKE_LOG" || fail "a stopped gateway was not started: $(cat "$FAKE_LOG")"
+grep -q "^k8s deploy-gateway" "$FAKE_LOG" && fail "starting a stopped current gateway rebuilt it"
 
 echo "a failed build keeps the deployed revision:"
 c3=$(commit c3)
