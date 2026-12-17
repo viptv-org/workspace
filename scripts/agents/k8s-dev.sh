@@ -106,7 +106,7 @@ exposed() { [ -n "$(k get ingress backend --ignore-not-found -o name 2>/dev/null
 cmd_apply() {
     [ -s "$records/backend-image" ] || die "no backend image recorded; run deploy-backend first" 2
     [ -s "$records/gateway-image" ] || die "no gateway image recorded; run deploy-gateway first" 2
-    "${kubectl[@]}" get namespace "$ns" >/dev/null 2>&1 || "${kubectl[@]}" create namespace "$ns" >/dev/null
+    "${kubectl[@]}" get namespace "$ns" >/dev/null 2>&1 || "${kubectl[@]}" create namespace "$ns" --save-config >/dev/null
     render | "${kubectl[@]}" apply -f - --dry-run=server >/dev/null || die "manifests rejected"
     secret_from_env_file backend-env "$KMP_STATE/private.env"
     secret_from_env_file gateway-env "$gateway_state/env"
