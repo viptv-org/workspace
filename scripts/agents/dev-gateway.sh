@@ -2,9 +2,10 @@
 # Keep the dev playback gateway on playback-gateway main and prove the backend
 # can talk to it before the dev backend is redeployed.
 #
-#   dev-gateway.sh sync                 fast-forward the gateway clone and rebuild
-#                                       the dev gateway when origin/main is ahead
-#                                       of the deployed revision; start it if stopped
+#   dev-gateway.sh sync                 fast-forward the gateway clone and roll the
+#                                       dev gateway (k3s namespace viptv) out when
+#                                       origin/main is ahead of the deployed
+#                                       revision; apply the namespace if it is down
 #   dev-gateway.sh check <backend-dir>  deployed gateway == gateway origin/main,
 #                                       contains the backend's pinned gateway
 #                                       revision, and passes the backend's
@@ -12,40 +13,26 @@
 #   dev-gateway.sh release <backend-dir>  sync, check, then update the dev backend
 #
 # Exit: 0 ok, 1 build or check failed, 2 setup problem.
-# GATE_DRY_RUN=1 fetches and compares but never moves the clone, builds, starts
-# or tests a container, and never touches the dev backend.
+# GATE_DRY_RUN=1 fetches and compares but never moves the clone, builds, rolls
+# out or tests an image, and never touches the dev backend.
 #
 # Overrides: DEV_GATEWAY_CHECKOUT (default <org>/playback-gateway),
-# DEV_GATEWAY_STATE (compose env file `env`, REVISION, logs; default
-# ~/.local/state/viptv-gateway), DEV_GATEWAY_PROJECT (compose project,
-# default viptv-gateway), DEV_GATEWAY_DOCKER (default "sudo docker"),
-# DEV_BACKEND_UPDATE (default "<org>/.kmp-dev/kmp.sh update backend").
+# DEV_GATEWAY_STATE (gateway env file `env`, REVISION, logs; default
+# ~/.local/state/viptv-gateway), DEV_GATEWAY_K8S (default k8s-dev.sh next to
+# this script), DEV_GATEWAY_DOCKER (docker for the contract test, default
+# "sudo docker"), DEV_BACKEND_UPDATE (default "<org>/.kmp-dev/kmp.sh update backend").
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
 checkout=${DEV_GATEWAY_CHECKOUT:-$ORG_ROOT/playback-gateway}
 state=${DEV_GATEWAY_STATE:-$HOME/.local/state/viptv-gateway}
-project=${DEV_GATEWAY_PROJECT:-viptv-gateway}
+read -ra k8s <<<"${DEV_GATEWAY_K8S:-$here/k8s-dev.sh}"
 read -ra docker <<<"${DEV_GATEWAY_DOCKER:-sudo docker}"
 dry=${GATE_DRY_RUN:-}
 
-compose() { "${docker[@]}" compose -p "$project" --env-file "$state/env" -f "$checkout/compose.yaml" "$@"; }
 deployed() { cat "$state/REVISION" 2>/dev/null; }
 short() { if [ -n "$1" ]; then echo "${1:0:7}"; else echo unknown; fi; }
-container() {
-    "${docker[@]}" ps -a -q --filter "label=com.docker.compose.project=$project" \
-        --filter label=com.docker.compose.service=gateway | head -1
-}
-running() {
-    [ -n "$("${docker[@]}" ps -q --filter "label=com.docker.compose.project=$project" \
-        --filter label=com.docker.compose.service=gateway --filter status=running)" ]
-}
-# compose.yaml sets no restart policy; a recreated container comes up with "no".
-keep_restarting() {
-    local id
-    id=$(container)
-    [ -n "$id" ] && "${docker[@]}" update --restart unless-stopped "$id" >/dev/null
-}
+running() { "${k8s[@]}" ready gateway >/dev/null 2>&1; }
 fetch_main() {
     git -C "$checkout" fetch -q origin main || { echo "gateway: fetch failed in $checkout" >&2; return 2; }
     git -C "$checkout" rev-parse origin/main
@@ -58,9 +45,9 @@ cmd_sync() {
     if [ -n "$have" ] && git -C "$checkout" merge-base --is-ancestor "$want" "$have" 2>/dev/null; then
         running && { echo "gateway current ${have:0:7}"; return 0; }
         [ -n "$dry" ] && { echo "dry run: gateway ${have:0:7} is current but stopped; would start it"; return 0; }
-        [ -r "$state/env" ] || { echo "gateway: no compose env file at $state/env" >&2; return 2; }
-        compose up -d > "$state/up.log" 2>&1 || { echo "gateway: start failed (see $state/up.log)"; return 1; }
-        keep_restarting || echo "gateway: could not set restart policy" >&2
+        [ -r "$state/env" ] || { echo "gateway: no env file at $state/env" >&2; return 2; }
+        "${k8s[@]}" apply > "$state/up.log" 2>&1 && "${k8s[@]}" restart gateway >> "$state/up.log" 2>&1 ||
+            { echo "gateway: start failed (see $state/up.log)"; return 1; }
         echo "gateway started ${have:0:7}"
         return 0
     fi
@@ -68,18 +55,16 @@ cmd_sync() {
         echo "dry run: would fast-forward playback-gateway to ${want:0:7} and rebuild the dev gateway (deployed $(short "$have"))"
         return 0
     fi
-    [ -r "$state/env" ] || { echo "gateway: no compose env file at $state/env" >&2; return 2; }
+    [ -r "$state/env" ] || { echo "gateway: no env file at $state/env" >&2; return 2; }
     [ "$(git -C "$checkout" symbolic-ref -q --short HEAD)" = main ] ||
         { echo "gateway: $checkout is not on main; refusing" >&2; return 2; }
     git -C "$checkout" merge --ff-only -q "$want" || { echo "gateway: $checkout does not fast-forward to origin/main" >&2; return 2; }
     echo "gateway: building ${want:0:7} (log $state/build.log)"
-    if ! "$here/heavy.sh" "${docker[@]}" compose -p "$project" --env-file "$state/env" -f "$checkout/compose.yaml" \
-        up -d --build > "$state/build.log" 2>&1; then
+    if ! "$here/heavy.sh" "${k8s[@]}" deploy-gateway "$checkout" "$want" > "$state/build.log" 2>&1; then
         echo "gateway: build failed for ${want:0:7} (see $state/build.log); deployed stays $(short "$have")"
         return 1
     fi
     printf '%s\n' "$want" > "$state/REVISION"
-    keep_restarting || echo "gateway: could not set restart policy" >&2
     echo "gateway deployed ${want:0:7}"
 }
 
@@ -99,8 +84,8 @@ cmd_check() {
         echo "dry run: gateway ${have:0:7} matches main and the backend pin; would run the backend's gateway contract test against the deployed image"
         return 0
     fi
-    image=$(c=$(container) && [ -n "$c" ] && "${docker[@]}" inspect -f '{{.Image}}' "$c")
-    [ -n "$image" ] || { echo "gateway check: no deployed $project gateway container" >&2; return 2; }
+    image=$("${k8s[@]}" gateway-image 2>/dev/null)
+    [ -n "$image" ] || { echo "gateway check: no deployed gateway image" >&2; return 2; }
     shim=$(mktemp -d) || return 2
     printf '#!/usr/bin/env bash\nexec %s "$@"\n' "${docker[*]}" > "$shim/docker"
     chmod +x "$shim/docker"

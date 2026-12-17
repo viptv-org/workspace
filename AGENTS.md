@@ -101,6 +101,9 @@ commits to `main`, so `main` always builds. Subagents read
 - The owner's shell is fish: write helper scripts to a file and run them with
   bash. Redirect noisy output to a file and read it back.
 - Docker needs `sudo` (passwordless).
+- The KMP dev instance (backend, gateway) runs in the k3s namespace `viptv`,
+  driven by `scripts/agents/k8s-dev.sh` and the ignored `.kmp-dev/kmp.sh`.
+  Other namespaces on the cluster belong to other projects: never touch them.
 - Scripts here are plain bash; on Windows use Git Bash or WSL2.
 
 ## Physical Roku and beta deployment
