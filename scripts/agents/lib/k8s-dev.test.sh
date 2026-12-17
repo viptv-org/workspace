@@ -19,6 +19,7 @@ state=$tmp/state gateway_state=$tmp/gateway
 mkdir -p "$state/k8s" "$gateway_state" "$tmp/bin" "$tmp/org/.kmp-dev"
 cat > "$tmp/config.env" <<EOF
 KMP_STATE=$state
+KMP_ROOT=$tmp/org
 KMP_HOSTNAME=kmp.test.invalid
 KMP_GATEWAY_HOSTNAME=gw.test.invalid
 KMP_TUNNEL=named-tunnel
@@ -181,10 +182,8 @@ mkdir -p "$state/data" && echo old-host-db > "$state/data/viptv.sqlite"
 printf '#!/bin/sh\necho k8s\n' > "$tmp/org/.kmp-dev/kmp.sh"
 printf '#!/bin/sh\necho tmux\n' > "$tmp/org/.kmp-dev/kmp.sh.pre-k8s"
 chmod +x "$tmp/org/.kmp-dev/"*
-mkdir -p "$tmp/org/scripts/agents/lib" && cp "$script" "$tmp/org/scripts/agents/" && cp "$here/root.sh" "$tmp/org/scripts/agents/lib/"
-mkdir -p "$tmp/org/design"
 : > "$FAKE_LOG"
-FAKE_READY=0 timeout 30 "$tmp/org/scripts/agents/k8s-dev.sh" rollback > "$tmp/rollback.out" 2>&1 || fail "rollback failed: $(cat "$tmp/rollback.out")"
+FAKE_READY=0 timeout 30 "$script" rollback > "$tmp/rollback.out" 2>&1 || fail "rollback failed: $(cat "$tmp/rollback.out")"
 first_dns=$(grep -n '^cloudflared tunnel route dns' "$FAKE_LOG" | head -1 | cut -d: -f1)
 ingress_gone=$(grep -n 'delete ingress backend gateway' "$FAKE_LOG" | head -1 | cut -d: -f1)
 [ -n "$ingress_gone" ] && [ -n "$first_dns" ] && [ "$ingress_gone" -lt "$first_dns" ] ||

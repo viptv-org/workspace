@@ -269,8 +269,8 @@ route_to_named_tunnel() {
 }
 
 cmd_rollback() {
-    : "${KMP_TUNNEL:?}"
-    local data=$KMP_STATE/data kmp=$ORG_ROOT/.kmp-dev/kmp.sh stamp
+    : "${KMP_TUNNEL:?}" "${KMP_ROOT:?}"
+    local data=$KMP_STATE/data kmp=$KMP_ROOT/.kmp-dev/kmp.sh stamp
     stamp=$(date +%Y%m%dT%H%M%S)
     [ -x "$kmp.pre-k8s" ] || die "no $kmp.pre-k8s to restore" 2
     echo "rollback: removing the Ingresses (the controller deletes their DNS records)"
@@ -289,7 +289,7 @@ cmd_rollback() {
     route_to_named_tunnel "$KMP_HOSTNAME"
     route_to_named_tunnel "$KMP_GATEWAY_HOSTNAME"
     echo "rollback: starting the docker gateway (builds the image when docker has none)"
-    "${docker[@]}" compose -p viptv-gateway --env-file "$gateway_state/env" -f "$ORG_ROOT/playback-gateway/compose.yaml" up -d --build \
+    "${docker[@]}" compose -p viptv-gateway --env-file "$gateway_state/env" -f "$KMP_ROOT/playback-gateway/compose.yaml" up -d --build \
         > "$gateway_state/rollback-up.log" 2>&1 || echo "rollback: docker gateway failed to start (see $gateway_state/rollback-up.log)"
     echo "rollback done: tmux $KMP_TMUX serves https://$KMP_HOSTNAME; the namespace is scaled to 0 and kept"
 }
