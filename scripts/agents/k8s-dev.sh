@@ -25,8 +25,10 @@
 # Config: K8S_DEV_CONFIG (default <org>/.kmp-dev/config.env) gives the hostnames,
 # KMP_STATE and the Android values; DEV_GATEWAY_STATE (default
 # ~/.local/state/viptv-gateway) holds the gateway env file. Deployed image refs
-# live in $KMP_STATE/k8s. Overrides for tests: K8S_DEV_KUBECTL, K8S_DEV_SUDO,
-# K8S_DEV_DOCKER, K8S_DEV_IMPORT, K8S_DEV_CLOUDFLARED, K8S_DEV_SYSTEMCTL.
+# live in $KMP_STATE/k8s. Images are built with K8S_DEV_BUILDER (default
+# rootless podman: docker's data root sits on a slow SMR disk). Overrides for
+# tests: K8S_DEV_KUBECTL, K8S_DEV_SUDO, K8S_DEV_DOCKER, K8S_DEV_IMPORT,
+# K8S_DEV_CLOUDFLARED, K8S_DEV_SYSTEMCTL.
 set -euo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
@@ -37,6 +39,12 @@ ns=viptv
 read -ra kubectl <<<"${K8S_DEV_KUBECTL:-kubectl}"
 read -ra sudo <<<"${K8S_DEV_SUDO:-sudo}"
 read -ra docker <<<"${K8S_DEV_DOCKER:-sudo docker}"
+read -ra builder <<<"${K8S_DEV_BUILDER:-podman}"
+# Dockerfiles name Docker Hub images by short name; podman resolves those only through a search list.
+registries=$(mktemp)
+trap 'rm -f "$registries"' EXIT
+printf 'unqualified-search-registries = ["docker.io"]\nshort-name-mode = "permissive"\n' > "$registries"
+export CONTAINERS_REGISTRIES_CONF=$registries
 read -ra import <<<"${K8S_DEV_IMPORT:-sudo k3s ctr -n k8s.io images import -}"
 read -ra cloudflared <<<"${K8S_DEV_CLOUDFLARED:-cloudflared}"
 read -ra systemctl <<<"${K8S_DEV_SYSTEMCTL:-systemctl --user}"
@@ -114,7 +122,8 @@ cmd_expose() {
 
 wait_rollout() { k rollout status "deploy/$1" --timeout="${2:-300s}" >/dev/null; }
 
-import_image() { "${docker[@]}" save "$1" | "${import[@]}" >/dev/null; }
+# Podman names an unqualified tag localhost/..., which the pod's image ref would not match.
+import_image() { "${builder[@]}" save "docker.io/$1" | "${import[@]}" >/dev/null; }
 
 # Keep the deployed image and the two before it; the rest only fill the disk.
 prune_images() {
@@ -124,7 +133,7 @@ prune_images() {
     sort -u "$history" | while read -r old; do
         grep -qxF "$old" <<<"$keep" && continue
         "${sudo[@]}" k3s ctr -n k8s.io images rm "docker.io/$old" >/dev/null 2>&1 || true
-        "${docker[@]}" image rm "$old" >/dev/null 2>&1 || true
+        "${builder[@]}" image rm "docker.io/$old" >/dev/null 2>&1 || true
     done
     mv "$history.keep" "$history"
 }
@@ -164,7 +173,7 @@ cmd_deploy_backend() {
     cp "$binary" "$ctx/viptv-server"
     printf '%s\n' "$revision" > "$ctx/REVISION"
     ref=viptv/backend:${revision:0:12}-$(sha256sum "$binary" | cut -c1-8)
-    "${docker[@]}" build -q -t "$ref" -f "$manifests/backend.Dockerfile" "$ctx" >/dev/null || { rm -rf "$ctx"; die "backend image build failed"; }
+    "${builder[@]}" build -q -t "docker.io/$ref" -f "$manifests/backend.Dockerfile" "$ctx" >/dev/null || { rm -rf "$ctx"; die "backend image build failed"; }
     rm -rf "$ctx"
     roll_out backend "$ref"
 }
@@ -175,7 +184,7 @@ cmd_deploy_gateway() {
     ctx=$(mktemp -d)
     git -C "$checkout" archive "$revision" | tar -x -C "$ctx" || { rm -rf "$ctx"; die "could not export $revision from $checkout"; }
     ref=viptv/playback-gateway:${revision:0:12}
-    "${docker[@]}" build -t "$ref" "$ctx" || { rm -rf "$ctx"; die "gateway image build failed"; }
+    "${builder[@]}" build -t "docker.io/$ref" "$ctx" || { rm -rf "$ctx"; die "gateway image build failed"; }
     rm -rf "$ctx"
     roll_out gateway "$ref"
 }
@@ -184,8 +193,8 @@ cmd_gateway_image() {
     local ref id
     ref=$(cat "$records/gateway-image" 2>/dev/null) || die "no gateway image recorded" 2
     if ! id=$("${docker[@]}" image inspect -f '{{.Id}}' "$ref" 2>/dev/null); then
-        "${sudo[@]}" k3s ctr -n k8s.io images export - "docker.io/$ref" | "${docker[@]}" load >/dev/null ||
-            die "$ref is neither in docker nor in k3s" 2
+        "${builder[@]}" save "docker.io/$ref" | "${docker[@]}" load >/dev/null ||
+            die "$ref is neither in docker nor in the builder's store" 2
         id=$("${docker[@]}" image inspect -f '{{.Id}}' "$ref")
     fi
     echo "$id"
