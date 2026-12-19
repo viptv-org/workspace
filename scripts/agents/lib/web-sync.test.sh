@@ -93,6 +93,15 @@ grep -q "kmp build web" "$FAKE_LOG" && fail "web-sync built while the web build 
 grep -q old "$state/web/REVISION" || fail "web-sync replaced the revision while locked"
 wait "$holder"
 
+echo "a good tag moved upstream does not stop the sync:"
+git -C "$seed" tag -f -a good/2026-12-16-9 -m moved "$c3" >/dev/null
+git -C "$seed" push -q -f origin refs/tags/good/2026-12-16-9
+printf 'old\n' > "$state/web/REVISION"
+run
+[ $code = 0 ] || fail "a moved upstream tag made web-sync exit $code: $out"
+[ "$(cat "$state/web/REVISION")" = "$c2" ] || fail "after a moved tag web REVISION is $(cat "$state/web/REVISION"), expected $c2"
+printf 'old\n' > "$state/web/REVISION"
+
 echo "a failed build keeps the previous revision:"
 FAKE_BUILD_FAIL=1 run
 [ $code = 1 ] || fail "a failed build exited $code: $out"
