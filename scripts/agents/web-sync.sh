@@ -32,7 +32,7 @@ fi
 [ -r "$kmp" ] || { echo "web sync: no kmp.sh at $kmp" >&2; exit 2; }
 [ -r "$kmp_config" ] || { echo "web sync: no kmp config at $kmp_config" >&2; exit 2; }
 
-git -C "$app" fetch -q origin --tags || { echo "web sync: fetch failed in $app" >&2; exit 1; }
+git -C "$app" fetch -q --force origin --tags || { echo "web sync: fetch failed in $app" >&2; exit 1; }
 tag=$(git -C "$app" tag -l 'good/*' --sort=-version:refname | head -1)
 [ -n "$tag" ] || { echo "web sync: no good/* tags in $app; leaving the dev web app alone"; exit 0; }
 target=$(git -C "$app" rev-parse --verify "refs/tags/$tag^{commit}") || exit 1
