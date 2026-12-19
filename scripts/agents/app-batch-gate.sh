@@ -82,5 +82,9 @@ flock /tmp/viptv-emulator.lock bash "$kmp" install-apk emulator-5580 > "$run/ins
 bash "$kmp" publish-update > "$run/publish.log" 2>&1 && echo "Published update feed: $(tail -1 "$run/publish.log")" || echo "Publish failed: see $run/publish.log"
 
 export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 RUSTUP_TOOLCHAIN=1.98.0
-gate_gradle "$wt" "$run/web.log" "$WS_ROOT/scripts/agents/heavy.sh" bash "$kmp" build web || echo "Web build failed: see $run/web.log"
+(
+    exec 6>>"$state/.web-build.lock"
+    flock 6
+    gate_gradle "$wt" "$run/web.log" "$WS_ROOT/scripts/agents/heavy.sh" bash "$kmp" build web
+) || echo "Web build failed: see $run/web.log"
 [ "$(cat "$state/web/REVISION" 2>/dev/null)" = "$sha" ] && echo "Web app rebuilt from $sha" || echo "Web REVISION is $(cat "$state/web/REVISION" 2>/dev/null), not the tested $sha"
