@@ -6,8 +6,9 @@
 # RED; still running -> wait (lib/gate-ci.sh); no result -> run desktopTest and
 # the web compile here first. A green APK build -> tag good/<date>-<n>, promote
 # edge to main (fast-forward, closing the promoted PRs' issues), then the
-# private post-merge steps (TV emulator install, update feed, web app, via the
-# ignored .kmp-dev tooling). Red -> main is untouched.
+# private post-merge steps (TV emulator install, Android update feed, web app, via
+# the ignored .kmp-dev tooling) and the Linux desktop update feed
+# (publish-desktop-update.sh). Red -> main is untouched.
 # Logs go to a per-run directory, printed as "logs <dir>"; a second app gate
 # refuses while one runs. GATE_DRY_RUN=1 prepares the worktree, prints the SHA
 # and the CI verdict without waiting, and stops.
@@ -80,6 +81,8 @@ git tag -a $tag -m "Green batch: $passed and APK passed at $rev" "$sha" && git p
 "$HOME/.local/android-sdk/platform-tools/adb" start-server >/dev/null 2>&1 8>&-
 flock /tmp/viptv-emulator.lock bash "$kmp" install-apk emulator-5580 > "$run/install.log" 2>&1 && echo "TV installed $(readlink "$apk_dir/latest.apk")" || echo "TV install failed: $(tail -1 "$run/install.log") (systemctl --user is-active serve-avd-emulator.service)"
 bash "$kmp" publish-update > "$run/publish.log" 2>&1 && echo "Published update feed: $(tail -1 "$run/publish.log")" || echo "Publish failed: see $run/publish.log"
+gate_gradle "$wt" "$run/desktop-publish.log" "$WS_ROOT/scripts/agents/heavy.sh" bash "$WS_ROOT/scripts/agents/publish-desktop-update.sh" "$wt" \
+    && echo "Desktop feed: $(tail -1 "$run/desktop-publish.log")" || echo "Desktop publish failed: see $run/desktop-publish.log"
 
 export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 RUSTUP_TOOLCHAIN=1.98.0
 (
