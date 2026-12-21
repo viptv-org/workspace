@@ -42,7 +42,8 @@ if [ "${3:-}" = exec ] && [ "${4:-}" = deploy/backend ]; then
     fi
     out=$(basename "${!#}")
     f=$FAKE_DIR/pv/$out
-    sqlite3 "$FAKE_DIR/pv/data/viptv.sqlite" ".backup '$f'" || exit 1
+    python3 -I -c 'import sqlite3, sys
+sqlite3.connect(sys.argv[1]).backup(sqlite3.connect(sys.argv[2]))' "$FAKE_DIR/pv/data/viptv.sqlite" "$f" || exit 1
     [ -z "${FAKE_BACKUP_CORRUPT:-}" ] || printf 'not sqlite' > "$f"
     printf '%s %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(stat -c %s "$f")"
     exit 0
@@ -87,6 +88,11 @@ cat > "$tmp/bin/run-unprivileged" <<'EOF'
 script=${2//chown -R 1000:1000/true}
 bash -c "$script" "${@:3}"
 EOF
+cat > "$tmp/bin/sqlite3" <<'EOF'
+#!/usr/bin/env bash
+echo "the host has no sqlite3 command" >&2
+exit 127
+EOF
 cat > "$tmp/bin/cloudflared" <<'EOF'
 #!/usr/bin/env bash
 echo "cloudflared $*" >> "$FAKE_LOG"
@@ -94,7 +100,11 @@ EOF
 chmod +x "$tmp/bin/"*
 for t in docker import systemctl; do ln -s "$tmp/bin/log" "$tmp/bin/$t"; done
 mkdir -p "$tmp/pv/data" "$tmp/tmpdir"
-sqlite3 "$tmp/pv/data/viptv.sqlite" 'create table t(x); insert into t values (1), (2);'
+python3 -I -c 'import sqlite3, sys
+sqlite3.connect(sys.argv[1]).executescript("create table t(x); insert into t values (1), (2);")' "$tmp/pv/data/viptv.sqlite"
+rows() { python3 -I -c 'import sqlite3, sys
+print(sqlite3.connect(sys.argv[1]).execute("select count(*) from t").fetchone()[0])' "$1"; }
+export PATH=$tmp/bin:$PATH
 
 export TMPDIR=$tmp/tmpdir FAKE_LOG=$tmp/log FAKE_DIR=$tmp K8S_DEV_CONFIG=$tmp/config.env DEV_GATEWAY_STATE=$gateway_state \
     K8S_DEV_KUBECTL=$tmp/bin/kubectl K8S_DEV_SUDO=$tmp/bin/sudo K8S_DEV_DOCKER=$tmp/bin/docker K8S_DEV_BUILDER=$tmp/bin/docker \
@@ -195,13 +205,13 @@ run put "$tmp/web-src" ../escape
 echo "backup-db:"
 run backup-db "$tmp/backups/db.sqlite"
 [ $code = 0 ] || fail "backup-db exited $code: $out"
-[ "$(sqlite3 "$tmp/backups/db.sqlite" 'select count(*) from t')" = 2 ] || fail "backup-db did not copy the online backup: $out"
+[ "$(rows "$tmp/backups/db.sqlite")" = 2 ] || fail "backup-db did not copy the online backup: $out"
 [ "$(stat -c %a "$tmp/backups/db.sqlite")" = 600 ] || fail "the backup is readable by others"
 [ -z "$(find "$tmp/pv" -maxdepth 1 -name '.backup-*' -print -quit)" ] || fail "backup-db left a temp backup on the volume"
 rm -f "$tmp/corrupted"
 FAKE_CAT_CORRUPT_ONCE=1 run backup-db "$tmp/backups/db-retry.sqlite"
 [ $code = 0 ] || fail "backup-db did not retry a failed copy: $out"
-[ "$(sqlite3 "$tmp/backups/db-retry.sqlite" 'select count(*) from t')" = 2 ] || fail "backup-db retried with a bad copy"
+[ "$(rows "$tmp/backups/db-retry.sqlite")" = 2 ] || fail "backup-db retried with a bad copy"
 [ -z "$(find "$tmp/pv" -maxdepth 1 -name '.backup-*' -print -quit)" ] || fail "a retried backup left a temp backup on the volume"
 FAKE_BACKUP_CORRUPT=1 run backup-db "$tmp/backups/bad.sqlite"
 [ $code != 0 ] || fail "backup-db accepted a backup that failed integrity_check"
@@ -226,7 +236,7 @@ grep -q 'delete namespace\|delete pvc' "$FAKE_LOG" && fail "rollback deleted clu
 [ "$("$tmp/org/.kmp-dev/kmp.sh")" = tmux ] || fail "rollback did not restore the tmux kmp.sh"
 grep -q 'systemctl restart viptv-kmp.service' "$FAKE_LOG" || fail "rollback did not start the tmux instance"
 ls -d "$state"/data.pre-rollback-* >/dev/null 2>&1 || fail "rollback overwrote the old host database instead of keeping it"
-[ "$(sqlite3 "$state/data/viptv.sqlite" 'select count(*) from t')" = 2 ] || fail "rollback did not copy the cluster database back to the host"
+[ "$(rows "$state/data/viptv.sqlite")" = 2 ] || fail "rollback did not copy the cluster database back to the host"
 
 [ "$failures" = 0 ] || exit 1
 echo "k8s-dev: ok"

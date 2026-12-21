@@ -243,9 +243,19 @@ drop_backup_temp() {
     "${sudo[@]}" rm -f "$2" >/dev/null 2>&1 || true
 }
 
+sqlite_backup() {
+    python3 -I -c 'import sqlite3, sys
+source, target = sqlite3.connect(sys.argv[1]), sqlite3.connect(sys.argv[2])
+source.backup(target)
+target.close()' "$1" "$2"
+}
+sqlite_intact() {
+    python3 -I -c 'import sqlite3, sys
+sys.exit(sqlite3.connect(sys.argv[1]).execute("PRAGMA integrity_check").fetchall() != [("ok",)])' "$1" 2>/dev/null
+}
+
 cmd_backup_db() {
     local dest=${1:?usage: backup-db <dest>} dir name pod_path host_path meta sum size attempt copied tmpdir
-    command -v sqlite3 >/dev/null || die "sqlite3 is needed to verify the backup" 2
     mkdir -p "$(dirname "$dest")"
     if cmd_ready backend; then
         name=.backup-$$-$(date +%s%N).sqlite
@@ -284,14 +294,14 @@ cmd_backup_db() {
             die "could not read the database from the backend volume"
         fi
         if "${sudo[@]}" test -s "$dir/viptv.sqlite-wal"; then "${sudo[@]}" cat "$dir/viptv.sqlite-wal" > "$tmpdir/viptv.sqlite-wal"; fi
-        if ! sqlite3 "$tmpdir/viptv.sqlite" ".backup '$dest.tmp'"; then
+        if ! sqlite_backup "$tmpdir/viptv.sqlite" "$dest.tmp"; then
             rm -rf "$tmpdir" "$dest.tmp"
             die "database backup failed"
         fi
         rm -rf "$tmpdir"
     fi
     [ -s "$dest.tmp" ] || { rm -f "$dest.tmp"; die "database backup is empty"; }
-    [ "$(sqlite3 "$dest.tmp" 'PRAGMA integrity_check;')" = ok ] ||
+    sqlite_intact "$dest.tmp" ||
         { rm -f "$dest.tmp"; die "database backup failed integrity_check"; }
     chmod 600 "$dest.tmp" && mv "$dest.tmp" "$dest"
 }
