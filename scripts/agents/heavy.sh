@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run a heavy Gradle/cargo command in one of VIPTV_HEAVY_SLOTS lock slots
-# (default 3). Slot 1 is /tmp/viptv-heavy-build.lock, so plain
+# (else the number in <lock dir>/viptv-heavy-slots, else 3); cargo gets
+# CARGO_BUILD_JOBS (else <lock dir>/viptv-cargo-jobs, else 8). Slot 1 is /tmp/viptv-heavy-build.lock, so plain
 # `flock /tmp/viptv-heavy-build.lock …` callers still take a slot.
 # The command sees VIPTV_HEAVY_SLOT=<lock path>; a nested heavy.sh, or a tool
 # that checks it (app tools/dev-build.sh), reuses that slot instead of taking a
@@ -11,8 +12,9 @@
 # .rs and Cargo.toml files: cargo's fingerprints ignore the worktree path.
 # Usage: scripts/agents/heavy.sh ./gradlew --max-workers=1 :composeApp:desktopTest
 set -u
-slots=${VIPTV_HEAVY_SLOTS:-3}
 dir=${VIPTV_HEAVY_LOCK_DIR:-/tmp}
+slots=${VIPTV_HEAVY_SLOTS:-$(cat "$dir/viptv-heavy-slots" 2>/dev/null || echo 3)}
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(cat "$dir/viptv-cargo-jobs" 2>/dev/null || echo 8)}
 log=${VIPTV_HEAVY_LOG:-/tmp/viptv-heavy.log}
 [ $# -gt 0 ] || { echo "usage: $0 <command> [args...]" >&2; exit 2; }
 [ -z "${VIPTV_HEAVY_SLOT:-}" ] || exec "$@"
