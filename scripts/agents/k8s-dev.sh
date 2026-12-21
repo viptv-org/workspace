@@ -238,19 +238,61 @@ cmd_put() {
         if [ -e "$2" ]; then mv "$2" "$2.old"; fi; mv "$2.new" "$2"; rm -rf "$2.old"' _ "$src" "$dest"
 }
 
+drop_backup_temp() {
+    k exec deploy/backend -- rm -f "$1" >/dev/null 2>&1 || true
+    "${sudo[@]}" rm -f "$2" >/dev/null 2>&1 || true
+}
+
 cmd_backup_db() {
-    local dest=${1:?usage: backup-db <dest>} dir
+    local dest=${1:?usage: backup-db <dest>} dir name pod_path host_path meta sum size attempt copied tmpdir
+    command -v sqlite3 >/dev/null || die "sqlite3 is needed to verify the backup" 2
     mkdir -p "$(dirname "$dest")"
     if cmd_ready backend; then
-        k exec deploy/backend -- sh -c 'f=/state/.backup.sqlite; rm -f "$f"; sqlite3 /state/data/viptv.sqlite ".backup $f" && cat "$f"; s=$?; rm -f "$f"; exit $s' > "$dest.tmp" ||
-            { rm -f "$dest.tmp"; die "database backup failed"; }
+        name=.backup-$$-$(date +%s%N).sqlite
+        pod_path=/state/$name
+        host_path=$(state_dir)/$name
+        if ! meta=$(k exec deploy/backend -- sh -c '
+            set -e
+            out=$1
+            rm -f "$out"
+            sqlite3 /state/data/viptv.sqlite ".backup $out"
+            [ -s "$out" ] || exit 1
+            printf "%s %s\n" "$(sha256sum "$out" | cut -d" " -f1)" "$(stat -c %s "$out")"
+        ' sh "$pod_path"); then
+            drop_backup_temp "$pod_path" "$host_path"
+            die "database backup failed"
+        fi
+        read -r sum size <<<"$meta" || true
+        copied=0
+        for attempt in 1 2 3; do
+            if "${sudo[@]}" cat "$host_path" > "$dest.tmp" 2>/dev/null &&
+                [ "$(stat -c %s "$dest.tmp")" = "$size" ] &&
+                [ "$(sha256sum "$dest.tmp" | cut -d' ' -f1)" = "$sum" ]; then
+                copied=1
+                break
+            fi
+            sleep 1
+        done
+        drop_backup_temp "$pod_path" "$host_path"
+        [ "$copied" = 1 ] || { rm -f "$dest.tmp"; die "database backup copy did not match the checksum and size reported in the pod"; }
     else
         dir=$(state_dir)/data
         "${sudo[@]}" test -f "$dir/viptv.sqlite" || die "no database in the backend volume" 2
-        "${sudo[@]}" cat "$dir/viptv.sqlite" > "$dest.tmp"
-        if "${sudo[@]}" test -s "$dir/viptv.sqlite-wal"; then "${sudo[@]}" cat "$dir/viptv.sqlite-wal" > "$dest-wal"; fi
+        tmpdir=$(mktemp -d)
+        if ! "${sudo[@]}" cat "$dir/viptv.sqlite" > "$tmpdir/viptv.sqlite"; then
+            rm -rf "$tmpdir"
+            die "could not read the database from the backend volume"
+        fi
+        if "${sudo[@]}" test -s "$dir/viptv.sqlite-wal"; then "${sudo[@]}" cat "$dir/viptv.sqlite-wal" > "$tmpdir/viptv.sqlite-wal"; fi
+        if ! sqlite3 "$tmpdir/viptv.sqlite" ".backup '$dest.tmp'"; then
+            rm -rf "$tmpdir" "$dest.tmp"
+            die "database backup failed"
+        fi
+        rm -rf "$tmpdir"
     fi
     [ -s "$dest.tmp" ] || { rm -f "$dest.tmp"; die "database backup is empty"; }
+    [ "$(sqlite3 "$dest.tmp" 'PRAGMA integrity_check;')" = ok ] ||
+        { rm -f "$dest.tmp"; die "database backup failed integrity_check"; }
     chmod 600 "$dest.tmp" && mv "$dest.tmp" "$dest"
 }
 
