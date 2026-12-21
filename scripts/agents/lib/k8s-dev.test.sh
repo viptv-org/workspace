@@ -34,6 +34,19 @@ cat > "$tmp/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
 echo "kubectl $*" >> "$FAKE_LOG"
 args=" $* "
+if [ "${3:-}" = exec ] && [ "${4:-}" = deploy/backend ]; then
+    shift 6
+    if [ "$1" = rm ]; then
+        rm -f "$FAKE_DIR/pv/$(basename "$3")"
+        exit 0
+    fi
+    out=$(basename "${!#}")
+    f=$FAKE_DIR/pv/$out
+    sqlite3 "$FAKE_DIR/pv/data/viptv.sqlite" ".backup '$f'" || exit 1
+    [ -z "${FAKE_BACKUP_CORRUPT:-}" ] || printf 'not sqlite' > "$f"
+    printf '%s %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(stat -c %s "$f")"
+    exit 0
+fi
 case "$args" in
     *" create secret generic "*)
         name=$(sed -E 's/.* generic ([^ ]+) .*/\1/' <<<"$args")
@@ -45,7 +58,6 @@ case "$args" in
     *" get deploy "*"readyReplicas"*) echo "${FAKE_READY:-1}" ;;
     *" get pvc backend-state "*) echo pvc-1 ;;
     *" get pv pvc-1 "*) echo "$FAKE_DIR/pv" ;;
-    *" exec deploy/backend "*) echo sqlite-bytes ;;
 esac
 exit 0
 EOF
@@ -59,7 +71,15 @@ echo "sudo $*" >> "$FAKE_LOG"
 case "$1" in
     bash) shift; "$FAKE_DIR/bin/run-unprivileged" "$@" ;;
     test) shift; test "$@" ;;
-    cat) shift; cat "$@" ;;
+    cat)
+        shift
+        if [ -n "${FAKE_CAT_CORRUPT_ONCE:-}" ] && [ ! -e "$FAKE_DIR/corrupted" ]; then
+            touch "$FAKE_DIR/corrupted"
+            printf 'short'
+            exit 0
+        fi
+        cat "$@" ;;
+    rm) shift; rm -f "$@" ;;
 esac
 EOF
 cat > "$tmp/bin/run-unprivileged" <<'EOF'
@@ -74,7 +94,7 @@ EOF
 chmod +x "$tmp/bin/"*
 for t in docker import systemctl; do ln -s "$tmp/bin/log" "$tmp/bin/$t"; done
 mkdir -p "$tmp/pv/data" "$tmp/tmpdir"
-echo live-db > "$tmp/pv/data/viptv.sqlite"
+sqlite3 "$tmp/pv/data/viptv.sqlite" 'create table t(x); insert into t values (1), (2);'
 
 export TMPDIR=$tmp/tmpdir FAKE_LOG=$tmp/log FAKE_DIR=$tmp K8S_DEV_CONFIG=$tmp/config.env DEV_GATEWAY_STATE=$gateway_state \
     K8S_DEV_KUBECTL=$tmp/bin/kubectl K8S_DEV_SUDO=$tmp/bin/sudo K8S_DEV_DOCKER=$tmp/bin/docker K8S_DEV_BUILDER=$tmp/bin/docker \
@@ -174,8 +194,19 @@ run put "$tmp/web-src" ../escape
 
 echo "backup-db:"
 run backup-db "$tmp/backups/db.sqlite"
-[ "$(cat "$tmp/backups/db.sqlite")" = sqlite-bytes ] || fail "backup-db did not stream the online backup: $out"
+[ $code = 0 ] || fail "backup-db exited $code: $out"
+[ "$(sqlite3 "$tmp/backups/db.sqlite" 'select count(*) from t')" = 2 ] || fail "backup-db did not copy the online backup: $out"
 [ "$(stat -c %a "$tmp/backups/db.sqlite")" = 600 ] || fail "the backup is readable by others"
+[ -z "$(find "$tmp/pv" -maxdepth 1 -name '.backup-*' -print -quit)" ] || fail "backup-db left a temp backup on the volume"
+rm -f "$tmp/corrupted"
+FAKE_CAT_CORRUPT_ONCE=1 run backup-db "$tmp/backups/db-retry.sqlite"
+[ $code = 0 ] || fail "backup-db did not retry a failed copy: $out"
+[ "$(sqlite3 "$tmp/backups/db-retry.sqlite" 'select count(*) from t')" = 2 ] || fail "backup-db retried with a bad copy"
+[ -z "$(find "$tmp/pv" -maxdepth 1 -name '.backup-*' -print -quit)" ] || fail "a retried backup left a temp backup on the volume"
+FAKE_BACKUP_CORRUPT=1 run backup-db "$tmp/backups/bad.sqlite"
+[ $code != 0 ] || fail "backup-db accepted a backup that failed integrity_check"
+[ ! -e "$tmp/backups/bad.sqlite" ] || fail "backup-db kept a backup that failed integrity_check"
+[ -z "$(find "$tmp/pv" -maxdepth 1 -name '.backup-*' -print -quit)" ] || fail "a failed backup left a temp backup on the volume"
 
 echo "rollback:"
 mkdir -p "$state/data" && echo old-host-db > "$state/data/viptv.sqlite"
@@ -195,7 +226,7 @@ grep -q 'delete namespace\|delete pvc' "$FAKE_LOG" && fail "rollback deleted clu
 [ "$("$tmp/org/.kmp-dev/kmp.sh")" = tmux ] || fail "rollback did not restore the tmux kmp.sh"
 grep -q 'systemctl restart viptv-kmp.service' "$FAKE_LOG" || fail "rollback did not start the tmux instance"
 ls -d "$state"/data.pre-rollback-* >/dev/null 2>&1 || fail "rollback overwrote the old host database instead of keeping it"
-[ "$(cat "$state/data/viptv.sqlite")" = live-db ] || fail "rollback did not copy the cluster database back to the host"
+[ "$(sqlite3 "$state/data/viptv.sqlite" 'select count(*) from t')" = 2 ] || fail "rollback did not copy the cluster database back to the host"
 
 [ "$failures" = 0 ] || exit 1
 echo "k8s-dev: ok"
