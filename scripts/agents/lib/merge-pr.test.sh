@@ -2,6 +2,7 @@
 # Runs merge-pr.sh in a scratch org against a fake gh: an app merge into edge ends
 # the unfinished runs of older edge commits, never those of the merged commit or
 # of the commit the app gate noted, and nothing while that commit isn't known.
+# A PR whose full check hasn't passed is not merged.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -34,7 +35,7 @@ cat > "$tmp/bin/gh" <<'SH'
 #!/usr/bin/env bash
 case "$*" in
 "pr view "*) jq -nr --arg base "$(cat "$FAKE/base")" '{headRefOid: "head", headRefName: "feat/1", baseRefName: $base} | "\(.headRefOid) \(.headRefName) \(.baseRefName)"' ;;
-"pr checks "*) ;;
+"pr checks "*) cat "$FAKE/checks" ;;
 "api -X PUT "*/merge*) [ ! -e "$FAKE/refuse" ] || { echo 'HTTP 409'; exit 1; }; echo "true $(cat "$FAKE/merged")" ;;
 */force-cancel*) id=${2%/force-cancel}; echo "${id##*/}" >> "$FAKE/ended" ;;
 "api "*'?branch='*) [ ! -e "$FAKE/unreadable" ] || exit 1; jq -r "$4" "$FAKE/runs" ;;
@@ -57,6 +58,7 @@ done | jq -s '{workflow_runs: .}' > "$FAKE/runs"
 merges() {
     local what=$1 repo=$2 want=$6 ended
     echo "$3" > "$FAKE/base"; echo "$4" > "$FAKE/merged"
+    if [ -n "${CHECKS+x}" ]; then echo "$CHECKS"; else jq -nc --arg name "$repo checks" '[{name: $name, bucket: "pass"}]'; fi > "$FAKE/checks"
     rm -f "$FAKE/ended" "$note"; [ "$5" = - ] || echo "$5" > "$note"
     timeout 60 bash "$org/scripts/agents/merge-pr.sh" "$repo" 1 > "$tmp/out" 2>&1; code=$?
     ended=$(sort -n "$FAKE/ended" 2>/dev/null | tr '\n' ' ')
@@ -83,6 +85,11 @@ grep -q '^cleaned ' "$tmp/out" || fail "a failed fetch stopped the cleanup"
 mv "$tmp/away.git" "$tmp/app.git"
 touch "$FAKE/refuse"
 EXPECT=1 merges "a refused merge" app edge "$c3" idle ""
+rm "$FAKE/refuse"
+CHECKS='[{"name":"iOS simulator app and tests","bucket":"skipping"}]' EXPECT=2 merges "the test suite is not listed yet" app edge "$c3" idle ""
+grep -q 'app checks has not reported' "$tmp/out" || fail "the missing check is not named"
+CHECKS= EXPECT=2 merges "the checks are unreadable" app edge "$c3" idle ""
+FORCE=1 CHECKS= merges "a forced merge" app edge "$c3" idle "10 11 20 21"
 
 [ "$failures" = 0 ] || { echo "$failures failure(s)" >&2; exit 1; }
 echo PASS
