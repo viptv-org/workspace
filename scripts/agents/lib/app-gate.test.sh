@@ -219,6 +219,26 @@ case $1 in
     says "moved to ${c2:0:7}"
     [ "$(grep -c "^tv" "$PUT_OUT")" = 2 ] || fail "expected one TV install for each commit: $(cat "$PUT_OUT")"
 
+    scene "the gate notes the commit it tests, through a move, and that it chooses while it fetches"
+    note=$GATE_LOCK_ROOT/viptv-gate-app.lock.commit real_git=$(command -v git)
+    cat > "$tmp/bin/git" <<SH
+#!/usr/bin/env bash
+case " \$* " in *" fetch -q origin "*) cat "$note" >> "$tmp/notes" ;; esac
+exec "$real_git" "\$@"
+SH
+    chmod +x "$tmp/bin/git"
+    rm -f "$tmp/notes" "$note"
+    fake_checks "$c1" 10 cancelled queued
+    fake_checks "$c2" 20 green green
+    at 1 bash -c "cat $(printf %q "$note") >> $(printf %q "$tmp/notes"); git -C $(printf %q "$tmp/seed") push -q origin $c2:refs/heads/edge"
+    at 2 bash -c "cat $(printf %q "$note") >> $(printf %q "$tmp/notes")"
+    GATE_CI_WAIT=30 gate; exits 0; main_at "$c2"
+    rm "$tmp/bin/git"
+    [ "$(head -4 "$tmp/notes" | tr '\n' ' ')" = "choosing $c1 choosing $c2 " ] || fail "noted $(tr '\n' ' ' < "$tmp/notes")"
+    [ "$(cat "$note")" = idle ] || fail "after the gate the note is $(cat "$note")"
+    echo "$c1" > "$note"
+    GATE_DRY_RUN=1 gate; [ "$(cat "$note")" = "$c1" ] || fail "a dry run changed the note"
+
     scene "a failed APK build is RED before anything goes out"
     fake_checks "$c1" 10 ios-left queued
     touch "$PUT_OUT.fail-apk"

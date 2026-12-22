@@ -40,6 +40,7 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 gate_ci_checkout() {
     git -C "$1" checkout -q --detach "$3" && git -C "$1" submodule update -q --init native/core
 }
+gate_ci_target() { gate_note "$1"; }
 app=$ORG_ROOT/app
 branch=${GATE_BRANCH:-edge}
 wt=${GATE_WORKTREE:-/tmp/viptv-wt/gate-app/app}
@@ -50,6 +51,7 @@ if [ "${GATE_EARLY_DEV_BUILD:-1}" != 0 ]; then
     GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run"
 fi
 gate_lock app || exit
+[ -n "${GATE_DRY_RUN:-}" ] || { trap 'gate_note idle' EXIT; gate_note choosing; }
 git -C "$app" fetch -q origin || exit 2
 if [ -d "$wt" ]; then git -C "$wt" checkout -q --detach "origin/$branch" || exit 2
 else mkdir -p "$(dirname "$wt")" && git -C "$app" worktree add -q --detach "$wt" "origin/$branch" || exit 2; fi
@@ -61,6 +63,7 @@ if [ -n "${GATE_DRY_RUN:-}" ]; then
     echo "dry run: would gate and build $branch $sha in $wt (CI app checks: $GATE_CI $GATE_CI_URL; APK viptv-kmp-${sha:0:12}.apk, web REVISION $sha)"
     exit 0
 fi
+gate_note "$sha"
 
 prepare_run() {
     [ "${prepared:-}" != "$sha" ] || return 0

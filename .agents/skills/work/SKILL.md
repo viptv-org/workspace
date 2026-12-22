@@ -124,6 +124,9 @@ When a subagent reports:
    path. It refuses a PR whose checks are not green, merges with the repo's
    method, and removes the worktree and branches only after GitHub confirms
    the merge. If the check goes red, send the failure to the agent instead.
+   A merge into `app`'s `edge` also ends the unfinished `app checks` and `iOS
+   simulator` runs of older `edge` commits, except those of the commit a running
+   app gate tests.
    `playback-gateway` has no CI: merge on the agent's full-suite evidence. In
    `app` and `backend` the PR targets `edge`; elsewhere `main`. If it isn't
    `MERGEABLE`, have the agent merge its base branch and resolve the

@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
 # Merge a /work PR and clean up its worktree and branches only once GitHub confirms the merge.
+# An app merge into edge ends the CI runs of older edge commits, except the one the app gate tests.
 # Usage: scripts/agents/merge-pr.sh <repo> <pr>
 set -euo pipefail
 repo=$1 pr=$2
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
-read -r head branch < <(gh pr view "$pr" -R "viptv-org/$repo" --json headRefOid,headRefName --jq '"\(.headRefOid) \(.headRefName)"')
+. "$here/lib/gate-run.sh"
+. "$here/lib/gate-ci.sh"
+read -r head branch base < <(gh pr view "$pr" -R "viptv-org/$repo" --json headRefOid,headRefName,baseRefName --jq '"\(.headRefOid) \(.headRefName) \(.baseRefName)"')
 checks=$(gh pr checks "$pr" -R "viptv-org/$repo" --json name,bucket --jq '[.[]|select(.bucket!="pass" and .bucket!="skipping" and ((.bucket=="cancel" and (.name|contains("${{"))) | not))|"\(.name)=\(.bucket)"]|join(" ")' 2>/dev/null || true)
 [ -z "$checks" ] || [ "${FORCE:-}" = 1 ] || { echo "NOT merged $repo#$pr: checks not green: $checks (FORCE=1 overrides)" >&2; exit 2; }
 method=merge; case $repo in backend|design) method=squash ;; esac
-merged=$(gh api -X PUT "repos/viptv-org/$repo/pulls/$pr/merge" -f merge_method=$method -f sha="$head" --jq .merged 2>&1) || true
-[ "$merged" = true ] || { echo "NOT merged $repo#$pr: $merged" >&2; exit 1; }
+merged=$(gh api -X PUT "repos/viptv-org/$repo/pulls/$pr/merge" -f merge_method=$method -f sha="$head" --jq '"\(.merged) \(.sha)"' 2>&1) || true
+[ "${merged%% *}" = true ] || { echo "NOT merged $repo#$pr: $merged" >&2; exit 1; }
 echo "merged $repo#$pr ($method)"
 repo_dir=$ORG_ROOT/$repo; [ "$repo" = workspace ] && repo_dir=$WS_ROOT
 cd "$repo_dir"
+if [ "$repo/$base" = app/edge ]; then
+    git fetch -q origin && gate_ci_end_older viptv-org/app edge "${merged#* }" "$repo_dir" "app checks" "iOS simulator" || true
+fi
 git push -q origin --delete "$branch" 2>/dev/null || true
 wt=$(git worktree list --porcelain | awk -v b="refs/heads/$branch" '/^worktree /{w=$2} $0=="branch " b {print w}')
 case $wt in

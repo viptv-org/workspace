@@ -11,6 +11,13 @@
 # that leaves a daemon behind closes it with 8>&-, or that daemon holds the gate
 # lock for as long as it runs.
 #
+#   gate_note <commit|choosing|idle>  # what the gate holding the lock tests
+#   gate_noted <repo>                 # prints the note; nothing when there is none
+#
+# merge-pr.sh reads the note to spare that commit's CI runs. A gate notes
+# "choosing" before it fetches the branch and the commit once it has picked one,
+# so a merge that reads any other note knows the gate's next pick includes it.
+#
 # Overrides: GATE_LOG_ROOT (default /tmp/viptv-gate-logs),
 # GATE_LOCK_ROOT (default /tmp), GATE_LOG_KEEP_DAYS (default 7).
 # The test sets the roots to a scratch directory.
@@ -31,6 +38,14 @@ gate_lock() {
         return 4
     fi
     GATE_LOCK_REPO=$repo
+}
+
+gate_note() {
+    printf '%s\n' "$1" > "$GATE_LOCK.commit"
+}
+
+gate_noted() {
+    cat "${GATE_LOCK_ROOT:-/tmp}/viptv-gate-$1.lock.commit" 2>/dev/null || true
 }
 
 gate_logs() {

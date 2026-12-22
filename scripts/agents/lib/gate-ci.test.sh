@@ -284,6 +284,27 @@ echo "a run that lacks a runner is told apart:"
     expect cancelled queued       waiting   cancelled cancelled
     expect green     green        success   success   success
 
+    # side_by_side <old's app checks> <old's ios> <new's app checks> <new's ios> <old's verdict> <new's verdict>
+    side_by_side() {
+        local got
+        n=$((n + 1))
+        fake_github "$tmp/github-$n"
+        fake_checks "$old" 40 "$1" "$2"
+        fake_checks "$new" 50 "$3" "$4"
+        gate_ci owner/app "app checks" "$old" "$tmp/clone"; got="$GATE_CI ${GATE_CI_URL##*/}"
+        gate_ci owner/app "app checks" "$new" "$tmp/clone"; got="$got, $GATE_CI ${GATE_CI_URL##*/}"
+        echo "  $1 + $2 next to a newer $3 + $4: $got"
+        [ "$got" = "$5 40, $6 50" ] || { echo "FAIL: $1 + $2 next to $3 + $4: expected $5 40, $6 50" >&2; bad=1; }
+    }
+    side_by_side ios-left queued  ios-left behind  waiting waiting
+    side_by_side ios-left running ios-left behind  pending waiting
+    side_by_side ios-left lost    job-left behind  waiting pending
+    side_by_side ios-left evicted ios-left queued  pending waiting
+    side_by_side ios-left running red      behind  pending failure
+    side_by_side red      queued  ios-left lost    failure waiting
+    side_by_side green    green   job-left behind  success pending
+    side_by_side cancelled evicted ios-left queued cancelled waiting
+
     fake_github "$tmp/github-unreadable"
     fake_checks "$old" 40 ios-left lost
     rm "$FAKE_GITHUB/notes-4101"
