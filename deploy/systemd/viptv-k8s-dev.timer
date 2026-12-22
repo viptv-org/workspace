@@ -1,0 +1,9 @@
+[Unit]
+Description=Check every 2 minutes that the VIPTV dev images and deployments are healthy
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target
