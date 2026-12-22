@@ -126,17 +126,79 @@ run_gate cache-stuck
 [ "$(attempts)" = 2 ] || fail "an unfixable cache fault ran the build $(attempts) time(s), expected 2"
 echo "  attempts $(attempts), RED"
 
+logical_lines() {
+    awk '
+        /^[[:space:]]*#/ { next }
+        {
+            if (sub(/\\[[:space:]]*$/, "")) { buf = buf $0 " "; next }
+            print buf $0
+            buf = ""
+        }
+    ' "$1"
+}
+is_gradle_run() {
+    grep -qE '(^|[[:space:](])\./gradlew([[:space:]]|$)|(^|[[:space:]/=])kmp\.sh[[:space:]]+build([[:space:]]|$)|"?\$\{?kmp\}?"?[[:space:]]+build([[:space:]]|$)' <<< "$1"
+}
+audit_gates() {
+    local dir=$1 gate name line runs through bad=0
+    local gate_call='(^|[[:space:](;&])gate_gradle[[:space:]]+[^[:space:]>]'
+    for gate in "$dir"/*-batch-gate.sh "$dir"/lib/*.sh; do
+        [ -f "$gate" ] || continue
+        case $gate in *.test.sh) continue ;; esac
+        name=$(basename "$gate")
+        runs=0 through=0
+        while IFS= read -r line; do
+            if [[ $line =~ $gate_call ]]; then
+                through=$((through + 1))
+                runs=$((runs + 1))
+            elif is_gradle_run "$line"; then
+                runs=$((runs + 1))
+            fi
+        done < <(logical_lines "$gate")
+        [ "$runs" -gt 0 ] || continue
+        if [ "$(dirname "$gate")" = "$dir" ] && ! grep -q 'lib/kotlin-cache.sh' "$gate"; then
+            echo "FAIL: $name does not source lib/kotlin-cache.sh"
+            bad=1
+        fi
+        if [ "$through" = "$runs" ]; then
+            echo "  $name: $runs gradle run(s), all through gate_gradle"
+        else
+            echo "FAIL: $name runs gradle $runs time(s) but gate_gradle $through time(s)"
+            bad=1
+        fi
+    done
+    return $bad
+}
+
 echo "every gradle run in a gate goes through gate_gradle:"
-for gate in "$here"/../*-batch-gate.sh; do
-    name=$(basename "$gate")
-    runs=$(grep -v '^[[:space:]]*#' "$gate" | grep -cE 'gradlew|kmp\.sh build ')
-    [ "$runs" -gt 0 ] || continue
-    grep -q 'lib/kotlin-cache.sh' "$gate" || fail "$name does not source lib/kotlin-cache.sh"
-    through=$(grep -v '^[[:space:]]*#' "$gate" | grep -c 'gate_gradle ')
-    [ "$through" = "$runs" ] ||
-        fail "$name runs gradle $runs time(s) but gate_gradle $through time(s)"
-    echo "  $name: $runs gradle run(s), all through gate_gradle"
-done
+audit_gates "$here/.." > "$tmp/gates.txt"
+while IFS= read -r line; do
+    case $line in
+        FAIL:*) fail "${line#FAIL: }" ;;
+        *) echo "$line" ;;
+    esac
+done < "$tmp/gates.txt"
+
+echo "a gate with an unguarded gradle run is caught:"
+fake=$tmp/fake-gates
+mkdir -p "$fake"
+cat > "$fake/fake-batch-gate.sh" <<'GATE'
+#!/usr/bin/env bash
+. "$here/lib/kotlin-cache.sh"
+./gradlew --max-workers=1 :composeApp:desktopTest
+bash tools/kmp.sh build apk
+kmp=$run/kmp/kmp.sh
+bash "$kmp" build web
+GATE
+chmod +x "$fake/fake-batch-gate.sh"
+if audit_gates "$fake" > "$tmp/fake.txt"; then
+    fail "a gate with unguarded gradle runs passed the audit"
+fi
+grep -q 'runs gradle 3 time(s) but gate_gradle 0 time(s)' "$tmp/fake.txt" ||
+    fail "the fake gate's unguarded runs were not reported: $(cat "$tmp/fake.txt")"
+[ "$(grep -c '^FAIL: ' "$tmp/fake.txt")" = 1 ] ||
+    fail "the fake gate reported $(grep -c '^FAIL: ' "$tmp/fake.txt") failures, expected 1"
+echo "  fake-batch-gate.sh: 3 unguarded runs caught"
 
 if [ "$failures" -gt 0 ]; then
     echo "$failures failure(s)" >&2
