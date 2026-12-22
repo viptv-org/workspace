@@ -58,7 +58,7 @@ scenario timed-out "$old" 0 failure timed_out \
     "$(runs 'app_checks push completed timed_out')"
 scenario rerun-green "$old" 0 success completed-success \
     "$(runs 'app_checks push completed failure' 'app_checks workflow_dispatch completed success')"
-scenario cancelled "$old" 0 none - \
+scenario cancelled "$old" 0 cancelled app_checks-push-completed-cancelled \
     "$(runs 'app_checks push completed cancelled')"
 scenario no-run "$old" 0 none - "$(runs)"
 scenario other-workflow "$old" 0 none - \
@@ -82,10 +82,173 @@ scenario gh-error-to-deadline "$old" 0 pending unreadable ERROR
 
 grep -q "head_sha=$old" "$tmp/green/args" || fail "the query does not name the exact SHA: $(cat "$tmp/green/args")"
 
+echo "following edge:"
+git init -q "$tmp/seed"
+git -C "$tmp/seed" symbolic-ref HEAD refs/heads/edge
+commit() { git -C "$tmp/seed" -c user.name=t -c user.email=t@t commit -q --allow-empty -m "$1"; git -C "$tmp/seed" rev-parse HEAD; }
+c1=$(commit c1)
+c2=$(commit c2)
+c3=$(commit c3)
+c4=$(commit c4)
+git init -q --bare "$tmp/remote.git"
+git --git-dir="$tmp/remote.git" symbolic-ref HEAD refs/heads/edge
+git -C "$tmp/seed" remote add origin "$tmp/remote.git"
+git -C "$tmp/seed" push -q origin "$c1:refs/heads/edge"
+
+cat > "$tmp/fgh" <<'SH'
+#!/usr/bin/env bash
+STUB=$FGH_STUB
+printf '%s\n' "$*" >> "$STUB/calls"
+case " $* " in
+*force-cancel*)
+    id=
+    for a in "$@"; do
+        case $a in */actions/runs/*/force-cancel) id=${a#*/actions/runs/}; id=${id%%/*} ;; esac
+    done
+    echo "${id:-?}" >> "$STUB/cancels"
+    exit 0 ;;
+esac
+url=$2
+case $url in
+*head_sha=*)
+    sha=${url#*head_sha=}; sha=${sha%%&*}
+    n=$(cat "$STUB/count-$sha" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STUB/count-$sha"
+    [ -x "$STUB/advance-$sha" ] && "$STUB/advance-$sha"
+    f=$STUB/poll-$sha-$n; [ -f "$f" ] || f=$STUB/poll-$sha
+    [ -f "$f" ] || { echo "fgh: no poll answer for $sha" >&2; exit 1; }
+    jq -r "$4" "$f" ;;
+*'?branch='*)
+    jq -r "$4" "$STUB/branch-runs" ;;
+*)
+    echo "fgh: unsupported call: $*" >&2; exit 1 ;;
+esac
+SH
+chmod +x "$tmp/fgh"
+
+# scenario_dir <name>: fresh stub directory and a clone at c1.
+scenario_dir() {
+    local dir=$tmp/follow-$1
+    mkdir -p "$dir"
+    echo '{"workflow_runs":[]}' > "$dir/branch-runs"
+    git --git-dir="$tmp/remote.git" update-ref refs/heads/edge "$c1"
+    rm -rf "$tmp/clone-$1"
+    git clone -q "$tmp/remote.git" "$tmp/clone-$1"
+    echo "$dir"
+}
+
+# advance <dir> <sha> <next>: the stub moves edge to <next> after a poll for <sha>.
+advance() {
+    {
+        echo '#!/usr/bin/env bash'
+        printf 'git -C %q push -q origin %s:refs/heads/edge\n' "$tmp/seed" "$3"
+    } > "$1/advance-$2"
+    chmod +x "$1/advance-$2"
+}
+
+# follow <dir> <slug> <branch> <sha> <clone> <workflow...>
+follow() {
+    local dir=$1; shift
+    FGH_STUB=$dir GATE_GH=$tmp/fgh GATE_CI_WAIT=0 GATE_CI_POLL=0 GATE_CI_MOVES=${MOVES:-2} \
+        bash -c 'here=$1; shift; . "$here/gate-ci.sh"; gate_ci_follow "$@"; printf "state=%s sha=%s url=%s\n" "$GATE_CI" "$GATE_CI_SHA" "$GATE_CI_URL"' \
+        _ "$here" "$@"
+}
+
+s=$(scenario_dir moved-once)
+clone=$tmp/clone-moved-once
+printf '%s\n' "$(runs 'app_checks push completed cancelled')" > "$s/poll-$c1"
+printf '%s\n' "$(runs 'app_checks push completed success')" > "$s/poll-$c2"
+advance "$s" "$c1" "$c2"
+out=$(follow "$s" owner/app edge "$c1" "$clone" "app checks" "iOS simulator")
+case $out in *"state=success sha=$c2 "*) ;; *) fail "moved-once: $out" ;; esac
+[ "$(git -C "$clone" rev-parse HEAD)" = "$c2" ] || fail "moved-once: worktree is at $(git -C "$clone" rev-parse HEAD), expected $c2"
+case $out in *"${c1:0:7}"*"${c2:0:7}"*) ;; *) fail "moved-once log does not name both commits: $out" ;; esac
+case $out in *"moved to ${c2:0:7}"*) ;; *) fail "moved-once did not log the move: $out" ;; esac
+echo "  moved-once: $out"
+
+s=$(scenario_dir moved-limit)
+clone=$tmp/clone-moved-limit
+printf '%s\n' "$(runs 'app_checks push completed cancelled')" > "$s/poll-$c1"
+printf '%s\n' "$(runs 'app_checks push completed cancelled')" > "$s/poll-$c2"
+printf '%s\n' "$(runs 'app_checks push completed cancelled')" > "$s/poll-$c3"
+printf '%s\n' "$(runs 'app_checks push completed success')" > "$s/poll-$c4"
+advance "$s" "$c1" "$c2"
+advance "$s" "$c2" "$c3"
+advance "$s" "$c3" "$c4"
+jq -n --arg c3 "$c3" --arg c4 "$c4" '{workflow_runs:[
+ {"id":33,"name":"app checks","event":"push","head_branch":"edge","head_sha":$c3,"status":"queued","conclusion":null,"html_url":"https://ci/33"},
+ {"id":44,"name":"app checks","event":"push","head_branch":"edge","head_sha":$c4,"status":"queued","conclusion":null,"html_url":"https://ci/44"}
+]}' > "$s/branch-runs"
+out=$(follow "$s" owner/app edge "$c1" "$clone" "app checks" "iOS simulator")
+case $out in *"state=cancelled sha=$c3 "*) ;; *) fail "moved-limit: $out" ;; esac
+[ "$(git -C "$clone" rev-parse HEAD)" = "$c3" ] || fail "moved-limit: worktree is at $(git -C "$clone" rev-parse HEAD), expected $c3"
+case $out in *"moved to ${c2:0:7}"*) ;; *) fail "moved-limit first move: $out" ;; esac
+case $out in *"moved to ${c3:0:7}"*) ;; *) fail "moved-limit second move: $out" ;; esac
+case $out in *"moved to ${c4:0:7}"*) fail "moved-limit made a third move: $out" ;; esac
+[ ! -f "$s/count-$c4" ] || fail "moved-limit polled $c4 after the move limit"
+grep -qx 33 "$s/cancels" || fail "moved-limit did not end replaced run 33: $(cat "$s/cancels" 2>/dev/null)"
+grep -qx 44 "$s/cancels" && fail "moved-limit ended the newer edge run 44"
+echo "  moved-limit: $out"
+
+s=$(scenario_dir cancelled-no-newer)
+clone=$tmp/clone-cancelled-no-newer
+printf '%s\n' "$(runs 'app_checks push completed cancelled')" > "$s/poll-$c1"
+out=$(follow "$s" owner/app edge "$c1" "$clone" "app checks" "iOS simulator")
+case $out in *"state=cancelled sha=$c1 "*) ;; *) fail "cancelled-no-newer: $out" ;; esac
+[ "$(git -C "$clone" rev-parse HEAD)" = "$c1" ] || fail "cancelled-no-newer: worktree moved to $(git -C "$clone" rev-parse HEAD)"
+case $out in *"moved to "*) fail "cancelled-no-newer moved: $out" ;; esac
+echo "  cancelled-no-newer: $out"
+
+s=$(scenario_dir failure)
+clone=$tmp/clone-failure
+printf '%s\n' "$(runs 'app_checks push completed failure')" > "$s/poll-$c1"
+printf '%s\n' "$(runs 'app_checks push completed success')" > "$s/poll-$c2"
+git --git-dir="$tmp/remote.git" update-ref refs/heads/edge "$c2"
+out=$(follow "$s" owner/app edge "$c1" "$clone" "app checks" "iOS simulator")
+case $out in *"state=failure sha=$c1 "*) ;; *) fail "failure: $out" ;; esac
+[ "$(git -C "$clone" rev-parse HEAD)" = "$c1" ] || fail "failure: worktree moved to $(git -C "$clone" rev-parse HEAD)"
+echo "  failure: $out"
+
+s=$(scenario_dir success)
+clone=$tmp/clone-success
+printf '%s\n' "$(runs 'app_checks push completed success')" > "$s/poll-$c1"
+git --git-dir="$tmp/remote.git" update-ref refs/heads/edge "$c2"
+out=$(follow "$s" owner/app edge "$c1" "$clone" "app checks" "iOS simulator")
+case $out in *"state=success sha=$c1 "*) ;; *) fail "success: $out" ;; esac
+[ "$(git -C "$clone" rev-parse HEAD)" = "$c1" ] || fail "success: worktree moved to $(git -C "$clone" rev-parse HEAD)"
+echo "  success: $out"
+
+s=$(scenario_dir backend-move)
+clone=$tmp/clone-backend-move
+printf '%s\n' "$(runs 'backend_checks push completed cancelled')" > "$s/poll-$c1"
+printf '%s\n' "$(runs 'backend_checks push completed success')" > "$s/poll-$c2"
+advance "$s" "$c1" "$c2"
+out=$(follow "$s" owner/backend edge "$c1" "$clone" "backend checks")
+case $out in *"state=success sha=$c2 "*) ;; *) fail "backend-move: $out" ;; esac
+echo "  moved-once backend: $out"
+
+echo "ending replaced runs:"
+s=$tmp/end-replaced; mkdir -p "$s"
+jq -n --arg c1 "$c1" --arg c2 "$c2" --arg c3 "$c3" '{workflow_runs:[
+ {"id":11,"name":"app checks","event":"push","head_branch":"edge","head_sha":$c1,"status":"queued","conclusion":null,"html_url":"https://ci/11"},
+ {"id":12,"name":"iOS simulator","event":"push","head_branch":"edge","head_sha":$c1,"status":"in_progress","conclusion":null,"html_url":"https://ci/12"},
+ {"id":13,"name":"app checks","event":"push","head_branch":"edge","head_sha":$c2,"status":"queued","conclusion":null,"html_url":"https://ci/13"},
+ {"id":14,"name":"app checks","event":"push","head_branch":"main","head_sha":$c1,"status":"queued","conclusion":null,"html_url":"https://ci/14"},
+ {"id":15,"name":"app checks","event":"push","head_branch":"edge","head_sha":$c1,"status":"completed","conclusion":"cancelled","html_url":"https://ci/15"},
+ {"id":16,"name":"Android release","event":"push","head_branch":"edge","head_sha":$c1,"status":"queued","conclusion":null,"html_url":"https://ci/16"},
+ {"id":17,"name":"app checks","event":"pull_request","head_branch":"edge","head_sha":$c1,"status":"queued","conclusion":null,"html_url":"https://ci/17"},
+ {"id":18,"name":"app checks","event":"push","head_branch":"edge","head_sha":$c3,"status":"queued","conclusion":null,"html_url":"https://ci/18"},
+ {"id":19,"name":"iOS simulator","event":"push","head_branch":"edge","head_sha":$c1,"status":"queued","conclusion":null,"html_url":"https://ci/19"}
+]}' > "$s/branch-runs"
+out=$(FGH_STUB=$s GATE_GH=$tmp/fgh bash -c '. "$1/gate-ci.sh"; gate_ci_end_replaced "$2" "$3" "$4" "$5" "app checks" "iOS simulator"' \
+    _ "$here" owner/app edge "$c2" "$tmp/seed")
+[ "$(sort -n "$s/cancels" | tr '\n' ' ')" = "11 12 19 " ] || fail "end-replaced cancelled: $(sort -n "$s/cancels" | tr '\n' ' ') (expected 11 12 19)"
+case $out in *"ended replaced app checks run for ${c1:0:7}"*) ;; *) fail "end-replaced log: $out" ;; esac
+echo "  ended 11 12 19, kept 13 14 15 16 17 18"
+
 echo "every gate asks CI first:"
 for gate in "$here"/../*-batch-gate.sh; do
     grep -q 'lib/gate-ci.sh' "$gate" || fail "$(basename "$gate") does not source lib/gate-ci.sh"
-    grep -q 'gate_ci ' "$gate" || fail "$(basename "$gate") does not call gate_ci"
+    grep -q 'gate_ci_follow ' "$gate" || fail "$(basename "$gate") does not call gate_ci_follow"
 done
 
 if [ "$failures" -gt 0 ]; then

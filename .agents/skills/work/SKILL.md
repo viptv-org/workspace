@@ -141,9 +141,11 @@ sooner:
 
 - the suite is the CI check (`app checks`, `backend checks`) on the exact
   `edge` SHA: green skips the local suite, red is RED, a running check is
-  waited for (up to an hour, then `exit 5`: rerun later), and only a SHA with
-  no result (none, or cancelled) runs the suite locally. `GATE_DRY_RUN=1`
-  prints the SHA and the CI verdict;
+  waited for (up to an hour, then `exit 5`: rerun later). A cancelled check
+  moves the gate to a newer `edge` commit that contains it and waits for its
+  run, at most twice; otherwise a SHA with no result runs the suite locally.
+  Replaced `app checks` and `iOS simulator` runs of `edge` are ended unless the
+  gate waits for them. `GATE_DRY_RUN=1` prints the SHA and the CI verdict;
 - `app`: `scripts/agents/app-batch-gate.sh` builds the release APK in its own
   worktree detached at the tested commit, then the published APK and web app
   from that worktree; a gradle run that fails on a Kotlin incremental
