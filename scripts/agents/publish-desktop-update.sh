@@ -19,8 +19,13 @@ tool=$app/tools/publish_desktop_update.py
 
 export JAVA_HOME=${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64} RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-1.98.0} LC_ALL=C
 (cd "$app" && ./gradlew --max-workers=1 -Dorg.gradle.daemon.idletimeout=900000 :composeApp:createDistributable)
-image=$app/composeApp/build/compose/binaries/main/app/VIPTV-Experiment
-[ -x "$image/bin/VIPTV-Experiment" ] || { echo "no app image at $image" >&2; exit 1; }
+image=$app/composeApp/build/compose/binaries/main/app/VIPTV
+launcher=$image/bin/VIPTV
+if [ ! -x "$launcher" ]; then
+    image=$app/composeApp/build/compose/binaries/main/app/VIPTV-Experiment
+    launcher=$image/bin/VIPTV-Experiment
+fi
+[ -x "$launcher" ] || { echo "no app image at $image" >&2; exit 1; }
 
 # kmp.sh stages the web root under the same lock and carries updates/ across rebuilds.
 exec 7>"$KMP_STATE/.web-stage.lock"
