@@ -19,6 +19,7 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
 . "$here/lib/gate-run.sh"
 . "$here/lib/kotlin-cache.sh"
+. "$here/lib/app-desktop-tests.sh"
 . "$here/lib/gate-ci.sh"
 gate_ci_checkout() {
     git -C "$1" checkout -q --detach "$3" && git -C "$1" submodule update -q --init native/core
@@ -51,8 +52,8 @@ gate_logs app "$sha" || exit 2
 run=$GATE_LOG_DIR
 
 # kmp.sh reads the app checkout from its config; this copy's config points it at the gate worktree.
-mkdir -p "$run/kmp" && cp "$WS_ROOT/.kmp-dev/kmp.sh" "$run/kmp/" || exit 2
-printf 'source %q\nKMP_APP=%q\n' "$WS_ROOT/.kmp-dev/config.env" "$wt" > "$run/kmp/config.env" || exit 2
+mkdir -p "$run/kmp" && cp "$ORG_ROOT/.kmp-dev/kmp.sh" "$run/kmp/" || exit 2
+printf 'source %q\nKMP_APP=%q\n' "$ORG_ROOT/.kmp-dev/config.env" "$wt" > "$run/kmp/config.env" || exit 2
 kmp="$run/kmp/kmp.sh"
 
 "$WS_ROOT/scripts/agents/lib/prune-targets.sh" || true
@@ -62,17 +63,8 @@ if [ "$GATE_CI" = success ]; then
     passed="CI app checks ($GATE_CI_URL)"
 else
     echo "gate $branch $rev: desktopTest + compileKotlinWasmJs"
-    rm -rf composeApp/build/test-results/desktopTest
-    gate_gradle "$wt" "$run/desktopTest.log" "$WS_ROOT/scripts/agents/heavy.sh" ./gradlew --max-workers=1 -Dorg.gradle.daemon.idletimeout=900000 :composeApp:desktopTest :composeApp:compileKotlinWasmJs
+    gate_app_desktop_tests "$wt" "$run"
     code=$?
-    APP=$wt python3 - <<'PY'
-import glob,os,xml.etree.ElementTree as E
-t=f=0;fl=[]
-for p in glob.glob(os.environ['APP']+'/composeApp/build/test-results/desktopTest/*.xml'):
-    r=E.parse(p).getroot();t+=int(r.get('tests'));n=int(r.get('failures'))+int(r.get('errors'));f+=n
-    if n:fl.append(r.get('name'))
-print(f"tests={t} failed={f} {fl}")
-PY
     grep -E "^e: " "$run/desktopTest.log" | sort -u | head -20
     [ $code = 0 ] || { echo "RED $rev: desktopTest or web compile failed (see $run/desktopTest.log)"; exit 1; }
     passed="desktopTest, web compile"
