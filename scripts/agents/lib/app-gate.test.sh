@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# Runs app-batch-gate.sh in a scratch org against a fake GitHub, with doubles
+# for the emulator, the feeds and every build: dev builds may go out while iOS
+# has no runner, main and good/ tags never move before app checks are green, no
+# target gets a commit twice or an older one over a newer one. The scenes run in
+# four lanes at once, each with its own org; pass a lane's number to run it alone.
+set -uo pipefail
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+if [ $# = 0 ]; then
+    pids=() bad=0
+    for lane in 1 2 3 4; do bash "$0" "$lane" > "$tmp/$lane" 2>&1 & pids+=($!); done
+    for lane in 1 2 3 4; do wait "${pids[lane - 1]}" || bad=1; cat "$tmp/$lane"; done
+    [ "$bad" = 0 ] || exit 1
+    echo PASS
+    exit 0
+fi
+. "$here/fake-github.sh"
+failures=0
+fail() { echo "FAIL: $scene: $*" >&2; sed 's/^/    /' "$tmp/out" >&2; failures=$((failures + 1)); }
+
+export HOME=$tmp/home GIT_CONFIG_GLOBAL=$tmp/gitconfig GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
+export GATE_WORKTREE=$tmp/gate/app GATE_EMULATOR_LOCK=$tmp/emulator.lock GATE_LOCK_ROOT=$tmp/locks GATE_LOG_ROOT=$tmp/logs
+export GATE_CI_POLL=0 PUT_OUT=$tmp/ledger STATE=$HOME/.local/state/viptv-kmp APP_REMOTE=$tmp/app.git
+unset GATE_BRANCH GATE_DRY_RUN GATE_CI_WAIT GATE_EARLY_DEV_BUILD
+org=$tmp/org agents=$tmp/org/scripts/agents
+mkdir -p "$HOME/.local/android-sdk/platform-tools" "$GATE_LOCK_ROOT" "$org/scripts" "$org/.kmp-dev" "$tmp/bin"
+git config --global user.name t
+git config --global user.email t@example.invalid
+git config --global init.defaultBranch main
+git config --global protocol.file.allow always
+
+git init -q "$org"
+cp -r "$here/.." "$agents"
+# Merge trains wait while a process named after the real gate runs.
+mv "$agents/app-batch-gate.sh" "$agents/gate-under-test.sh"
+printf '#!/usr/bin/env bash\nexec "$@"\n' > "$agents/heavy.sh"
+printf '#!/usr/bin/env bash\n' | tee "$agents/lib/prune-targets.sh" "$HOME/.local/android-sdk/platform-tools/adb" "$tmp/bin/gh" > /dev/null
+cat > "$tmp/put-out.sh" <<'SH'
+# put_out <target> <sha>: records it with the commit main was at.
+put_out() {
+    [ ! -e "$PUT_OUT.fail-$1" ] || { rm "$PUT_OUT.fail-$1"; echo "$1 broke"; exit 1; }
+    main=$(git --git-dir="$APP_REMOTE" rev-parse main)
+    echo "$1 ${2:0:12} main=${main:0:12}" >> "$PUT_OUT"
+}
+SH
+cat > "$agents/publish-desktop-update.sh" <<SH
+#!/usr/bin/env bash
+. "$tmp/put-out.sh"
+put_out desktop-feed "\$(git -C "\$1" rev-parse HEAD)"
+SH
+touch "$org/.kmp-dev/config.env"
+cat > "$org/.kmp-dev/kmp.sh" <<SH
+#!/usr/bin/env bash
+. "\$(dirname "\$0")/config.env"
+. "$tmp/put-out.sh"
+sha=\$(git -C "\$KMP_APP" rev-parse HEAD)
+latest() { local apk; apk=\$(readlink "\$STATE/apk/latest.apk"); apk=\${apk#viptv-kmp-}; echo "\${apk%.apk}"; }
+case "\$1 \${2:-}" in
+"build apk")
+    put_out apk "\$sha"
+    mkdir -p "\$STATE/apk" && touch "\$STATE/apk/viptv-kmp-\${sha:0:12}.apk"
+    ln -sfn "viptv-kmp-\${sha:0:12}.apk" "\$STATE/apk/latest.apk" ;;
+"install-apk emulator-5580") put_out tv "\$(latest)" ;;
+"publish-update ") put_out android-feed "\$(latest)" ;;
+"build web") put_out web "\$sha"; mkdir -p "\$STATE/web"; echo "\$sha" > "\$STATE/web/REVISION" ;;
+*) echo "kmp double: \$*" >&2; exit 1 ;;
+esac
+SH
+chmod +x "$agents"/*.sh "$agents/lib/prune-targets.sh" "$HOME/.local/android-sdk/platform-tools/adb" "$tmp/bin/gh"
+export PATH=$tmp/bin:$PATH
+
+git init -q "$tmp/core" && git -C "$tmp/core" commit -q --allow-empty -m core
+git init -q "$tmp/seed"
+git -C "$tmp/seed" submodule --quiet add "$tmp/core" native/core
+mkdir -p "$tmp/seed/tools"
+printf '#!/usr/bin/env bash\necho local-suite >> "$PUT_OUT"\nexit 1\n' > "$tmp/seed/tools/desktop-test-shards.sh"
+chmod +x "$tmp/seed/tools/desktop-test-shards.sh"
+git -C "$tmp/seed" add -A
+commit() { git -C "$tmp/seed" commit -q --allow-empty -m "$1" && git -C "$tmp/seed" rev-parse HEAD; }
+c0=$(commit c0) c1=$(commit c1) c2=$(commit c2)
+git init -q --bare "$APP_REMOTE"
+git -C "$tmp/seed" remote add origin "$APP_REMOTE"
+git -C "$tmp/seed" push -q origin "$c0:refs/heads/main" "$c0:refs/heads/edge"
+git clone -q "$APP_REMOTE" "$org/app"
+touch "$org/app/local.properties"
+
+edge() { git -C "$tmp/seed" push -q -f origin "$1:refs/heads/edge"; }
+main() { git --git-dir="$APP_REMOTE" rev-parse main; }
+tags() { git --git-dir="$APP_REMOTE" tag -l | wc -l; }
+gate() { timeout 60 bash "$agents/gate-under-test.sh" > "$tmp/out" 2>&1; code=$?; }
+
+# scene <name>: main and edge at c0 and c1, nothing built, a new fake GitHub.
+scene() {
+    scene=$1
+    git -C "$tmp/seed" push -q -f origin "$c0:refs/heads/main" "$c1:refs/heads/edge"
+    git --git-dir="$APP_REMOTE" tag -l | xargs -r git --git-dir="$APP_REMOTE" tag -d > /dev/null
+    git -C "$org/app" tag -l | xargs -r git -C "$org/app" tag -d > /dev/null
+    rm -rf "$STATE" "$PUT_OUT"* && mkdir -p "$STATE/apk" && : > "$PUT_OUT"
+    fake_github "$tmp/github"
+    echo "$scene"
+}
+# at <lookup> <command...>: changes the world while the gate polls.
+at() {
+    local n=$1; shift
+    { echo '#!/usr/bin/env bash'; echo ". $(printf %q "$here/fake-github.sh")"; printf '%q ' "$@"; echo; } > "$FAKE_GITHUB/at-$n"
+    chmod +x "$FAKE_GITHUB/at-$n"
+}
+exits() { [ "$code" = "$1" ] || fail "exit $code, expected $1"; }
+says() { grep -qE -- "$1" "$tmp/out" || fail "the log lacks: $1"; }
+main_at() { [ "$(main)" = "$1" ] || fail "main is at $(main), expected $1"; }
+tagged() { [ "$(tags)" = "$1" ] || fail "$(tags) good/ tags, expected $1"; }
+# went_out <sha> <main at that time> <target...>: exactly these, once each.
+went_out() {
+    local sha=${1:0:12} main=${2:0:12} want; shift 2
+    want=$(for t in "$@"; do echo "$t $sha main=$main"; done | sort)
+    [ "$(sort "$PUT_OUT")" = "$want" ] || fail "went out: $(sort "$PUT_OUT" | tr '\n' ';') expected: $(tr '\n' ';' <<< "$want")"
+}
+all="apk tv android-feed desktop-feed web"
+
+case $1 in
+1)
+    scene "green checks promote first, then the dev builds go out"
+    fake_checks "$c1" 10 green green
+    gate; exits 0; main_at "$c1"; tagged 1
+    grep -v '^apk' "$PUT_OUT" > "$PUT_OUT.x"; mv "$PUT_OUT.x" "$PUT_OUT"
+    went_out "$c1" "$c1" tv android-feed desktop-feed web
+
+    for ios in queued behind lost requeued; do
+        scene "iOS without a runner ($ios), later green: dev builds first, main after iOS, nothing twice"
+        fake_checks "$c1" 10 ios-left "$ios"
+        at 4 fake_checks "$c1" 10 ios-left running
+        at 5 fake_checks "$c1" 10 green green
+        GATE_CI_WAIT=30 gate; exits 0; main_at "$c1"; tagged 1
+        says 'iOS still pending'; says "GREEN ${c1:0:7} tagged"
+        went_out "$c1" "$c0" $all
+    done
+    ;;
+2)
+    for ios in running red red-requeued evicted stopped none; do
+        scene "iOS $ios: nothing goes out"
+        fake_checks "$c1" 10 ios-left "$ios"
+        GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; tagged 0; went_out "$c1" "$c0"
+    done
+
+    for app in job-left:5 job-red:5 red:1; do
+        scene "another check not green (${app%:*}): nothing goes out"
+        fake_checks "$c1" 10 "${app%:*}" queued
+        GATE_CI_WAIT=0 gate; exits "${app#*:}"; main_at "$c0"; tagged 0; went_out "$c1" "$c0"
+    done
+    ;;
+3)
+    scene "iOS red after the dev builds: loud, main stays, the next gate covers the fix"
+    fake_checks "$c1" 10 ios-left queued
+    at 4 fake_checks "$c1" 10 red red
+    GATE_CI_WAIT=30 gate; exits 1; main_at "$c0"; tagged 0; went_out "$c1" "$c0" $all
+    says "^RED ${c1:0:7}: app checks failed on CI .*went out while iOS was pending and stay on tv, android-feed, desktop-feed, web .*main stays"
+    edge "$c2"; : > "$PUT_OUT"; rm "$FAKE_GITHUB/lookups"
+    fake_checks "$c2" 20 ios-left queued
+    at 4 fake_checks "$c2" 20 green green
+    GATE_CI_WAIT=30 gate; exits 0; main_at "$c2"; tagged 1; went_out "$c2" "$c0" $all
+
+    scene "a second gate on the same commit repeats nothing and promotes once iOS is green"
+    fake_checks "$c1" 10 ios-left queued
+    GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; went_out "$c1" "$c0" $all
+    says 'dev builds are out on tv, android-feed, desktop-feed, web; main untouched'
+    GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; went_out "$c1" "$c0" $all
+    fake_checks "$c1" 10 green green
+    gate; exits 0; main_at "$c1"; tagged 1; went_out "$c1" "$c0" $all
+
+    scene "a target that failed early is the only one tried again"
+    fake_checks "$c1" 10 ios-left queued
+    touch "$PUT_OUT.fail-tv"
+    GATE_CI_WAIT=0 gate; exits 5; went_out "$c1" "$c0" apk android-feed desktop-feed web
+    says 'TV install failed: tv broke'
+    : > "$PUT_OUT"
+    fake_checks "$c1" 10 green green
+    gate; exits 0; went_out "$c1" "$c1" tv
+
+    scene "an older commit replaces nothing newer"
+    edge "$c2"
+    fake_checks "$c2" 20 ios-left queued
+    GATE_CI_WAIT=0 gate; exits 5; went_out "$c2" "$c0" $all
+    edge "$c1"
+    fake_checks "$c1" 10 ios-left queued
+    GATE_CI_WAIT=0 gate; exits 5
+    grep -vE '^apk' "$PUT_OUT" > "$PUT_OUT.x"; mv "$PUT_OUT.x" "$PUT_OUT"
+    went_out "$c2" "$c0" tv android-feed desktop-feed web
+    says "tv carries the newer ${c2:0:7}"
+    ;;
+4)
+    scene "GATE_EARLY_DEV_BUILD=0 waits for iOS before anything goes out"
+    fake_checks "$c1" 10 ios-left queued
+    GATE_EARLY_DEV_BUILD=0 GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; went_out "$c1" "$c0"
+    fake_checks "$c1" 10 gave-up lost
+    GATE_EARLY_DEV_BUILD=0 gate; exits 1; main_at "$c0"; went_out "$c1" "$c0"
+
+    scene "app checks gave up on the runner: dev builds out, not RED, main stays"
+    fake_checks "$c1" 10 gave-up lost
+    GATE_CI_WAIT=30 gate; exits 5; main_at "$c0"; tagged 0; went_out "$c1" "$c0" $all
+    says 'gh run rerun 10 -R viptv-org/app --failed'
+    grep -q '^RED' "$tmp/out" && fail "a commit without a runner was called RED"
+
+    scene "app checks cancelled after the dev builds: no local suite, main stays"
+    fake_checks "$c1" 10 ios-left queued
+    at 4 fake_checks "$c1" 10 cancelled queued
+    GATE_CI_WAIT=30 gate; exits 5; main_at "$c0"; tagged 0; went_out "$c1" "$c0" $all
+
+    scene "the same without a dev build still runs the local suite"
+    fake_checks "$c1" 10 cancelled queued
+    gate; exits 1; main_at "$c0"; grep -qx local-suite "$PUT_OUT" || fail "the local suite did not run"
+
+    scene "cancelled for a newer commit after the dev builds: moves on to it"
+    fake_checks "$c1" 10 ios-left queued
+    fake_checks "$c2" 20 green green
+    at 4 bash -c ". $(printf %q "$here/fake-github.sh"); fake_checks $c1 10 cancelled evicted; git -C $(printf %q "$tmp/seed") push -q origin $c2:refs/heads/edge"
+    GATE_CI_WAIT=30 gate; exits 0; main_at "$c2"; tagged 1
+    says "moved to ${c2:0:7}"
+    [ "$(grep -c "^tv" "$PUT_OUT")" = 2 ] || fail "expected one TV install for each commit: $(cat "$PUT_OUT")"
+
+    scene "a failed APK build is RED before anything goes out"
+    fake_checks "$c1" 10 ios-left queued
+    touch "$PUT_OUT.fail-apk"
+    GATE_CI_WAIT=30 gate; exits 3; main_at "$c0"; went_out "$c1" "$c0"
+
+    scene "a dry run names the state and changes nothing"
+    fake_checks "$c1" 10 ios-left queued
+    GATE_DRY_RUN=1 gate; exits 0; main_at "$c0"; went_out "$c1" "$c0"; says 'CI app checks: waiting'
+    ;;
+*) echo "no lane $1" >&2; exit 2 ;;
+esac
+[ "$failures" = 0 ]

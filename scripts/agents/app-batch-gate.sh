@@ -11,9 +11,24 @@
 # PRs' issues), then the private post-merge steps (TV emulator install, Android
 # update feed, web app, via the ignored .kmp-dev tooling) and the Linux desktop
 # update feed (publish-desktop-update.sh). Red -> main is untouched.
+#
+# When every other check of the commit is green and its iOS simulator run never
+# got a macOS runner, the APK build and those dev builds go first, and the gate
+# then keeps waiting for iOS within the same GATE_CI_WAIT. The good/ tag and
+# main still need app checks green on that commit: iOS red after the dev builds
+# went out is RED, names where they stay, and the next gate covers the fix; a
+# commit whose dev builds went out this way never falls back to the local suite.
+# An iOS run that started, failed or was cancelled gets no early dev build.
+# GATE_EARLY_DEV_BUILD=0 turns the early dev build off. No target gets the same
+# commit twice, nor an older commit over a newer one (lib/dev-builds.sh).
+#
+# Exit: 0 green, 1 checks red, 2 setup problem, 3 APK build failed, 4 another
+# app gate runs, 5 no verdict yet: main untouched, rerun the gate later.
 # Logs go to a per-run directory, printed as "logs <dir>"; a second app gate
 # refuses while one runs. GATE_DRY_RUN=1 prepares the worktree, prints the SHA
-# and the CI verdict without waiting, and stops.
+# and the CI verdict without waiting, and stops. GATE_WORKTREE and
+# GATE_EMULATOR_LOCK move the gate's worktree and the emulator lock for
+# lib/app-gate.test.sh.
 set -o pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
@@ -21,14 +36,19 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/kotlin-cache.sh"
 . "$here/lib/app-desktop-tests.sh"
 . "$here/lib/gate-ci.sh"
+. "$here/lib/dev-builds.sh" || exit 2
 gate_ci_checkout() {
     git -C "$1" checkout -q --detach "$3" && git -C "$1" submodule update -q --init native/core
 }
 app=$ORG_ROOT/app
 branch=${GATE_BRANCH:-edge}
-wt=/tmp/viptv-wt/gate-app/app
+wt=${GATE_WORKTREE:-/tmp/viptv-wt/gate-app/app}
 state=$HOME/.local/state/viptv-kmp
 apk_dir=$state/apk
+DEV_BUILDS_STATE=$state
+if [ "${GATE_EARLY_DEV_BUILD:-1}" != 0 ]; then
+    GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run"
+fi
 gate_lock app || exit
 git -C "$app" fetch -q origin || exit 2
 if [ -d "$wt" ]; then git -C "$wt" checkout -q --detach "origin/$branch" || exit 2
@@ -41,23 +61,95 @@ if [ -n "${GATE_DRY_RUN:-}" ]; then
     echo "dry run: would gate and build $branch $sha in $wt (CI app checks: $GATE_CI $GATE_CI_URL; APK viptv-kmp-${sha:0:12}.apk, web REVISION $sha)"
     exit 0
 fi
-gate_ci_follow viptv-org/app "$branch" "$sha" "$wt" "app checks" "iOS simulator" || exit 2
-sha=$GATE_CI_SHA
-rev=${sha:0:7}
+
+prepare_run() {
+    [ "${prepared:-}" != "$sha" ] || return 0
+    gate_logs app "$sha" || exit 2
+    run=$GATE_LOG_DIR
+    # kmp.sh reads the app checkout from its config; this copy's config points it at the gate worktree.
+    mkdir -p "$run/kmp" && cp "$ORG_ROOT/.kmp-dev/kmp.sh" "$run/kmp/" || exit 2
+    printf 'source %q\nKMP_APP=%q\n' "$ORG_ROOT/.kmp-dev/config.env" "$wt" > "$run/kmp/config.env" || exit 2
+    kmp="$run/kmp/kmp.sh"
+    "$WS_ROOT/scripts/agents/lib/prune-targets.sh" || true
+    export RUSTUP_TOOLCHAIN=1.98.0 JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 LC_ALL=C VIPTV_PLAYBACK_GATEWAY=$ORG_ROOT/playback-gateway
+    prepared=$sha
+}
+
+build_apk() {
+    local apk=viptv-kmp-${sha:0:12}.apk
+    if [ "$(readlink "$apk_dir/latest.apk")" = "$apk" ] && [ -f "$apk_dir/$apk" ]; then
+        echo "APK already built from $sha"
+        return
+    fi
+    RUSTUP_TOOLCHAIN=1.98 gate_gradle "$wt" "$run/apk.log" "$WS_ROOT/scripts/agents/heavy.sh" bash "$kmp" build apk || { echo "RED $rev: APK build failed (see $run/apk.log)"; exit 3; }
+    [ "$(readlink "$apk_dir/latest.apk")" = "$apk" ] || { echo "RED $rev: latest.apk is $(readlink "$apk_dir/latest.apk"), not the tested $sha"; exit 3; }
+    echo "APK built from $sha"
+}
+
+dev_builds() {
+    if dev_build_due tv "$sha" "$wt"; then
+        # A daemon started under flock inherits the lock fd and holds it forever.
+        "$HOME/.local/android-sdk/platform-tools/adb" start-server >/dev/null 2>&1 8>&-
+        if flock "${GATE_EMULATOR_LOCK:-/tmp/viptv-emulator.lock}" bash "$kmp" install-apk emulator-5580 > "$run/install.log" 2>&1; then
+            dev_build_done tv "$sha"
+            echo "TV installed $(readlink "$apk_dir/latest.apk")"
+        else
+            echo "TV install failed: $(tail -1 "$run/install.log") (systemctl --user is-active serve-avd-emulator.service)"
+        fi
+    fi
+    if dev_build_due android-feed "$sha" "$wt"; then
+        if bash "$kmp" publish-update > "$run/publish.log" 2>&1; then
+            dev_build_done android-feed "$sha"
+            echo "Published update feed: $(tail -1 "$run/publish.log")"
+        else
+            echo "Publish failed: see $run/publish.log"
+        fi
+    fi
+    if dev_build_due desktop-feed "$sha" "$wt"; then
+        if RUSTUP_TOOLCHAIN=1.98 gate_gradle "$wt" "$run/desktop-publish.log" "$WS_ROOT/scripts/agents/heavy.sh" bash "$WS_ROOT/scripts/agents/publish-desktop-update.sh" "$wt"; then
+            dev_build_done desktop-feed "$sha"
+            echo "Desktop feed: $(tail -1 "$run/desktop-publish.log")"
+        else
+            echo "Desktop publish failed: see $run/desktop-publish.log"
+        fi
+    fi
+    (
+        exec 6>>"$state/.web-build.lock"
+        flock 6
+        dev_build_due web "$sha" "$wt" || exit 0
+        gate_gradle "$wt" "$run/web.log" "$WS_ROOT/scripts/agents/heavy.sh" bash "$kmp" build web || echo "Web build failed: see $run/web.log"
+        at=$(cat "$state/web/REVISION" 2>/dev/null)
+        [ "$at" = "$sha" ] && echo "Web app rebuilt from $sha" || echo "Web REVISION is $at, not the tested $sha"
+    )
+}
+
+deadline=$(( $(date +%s) + ${GATE_CI_WAIT:-3600} ))
+while :; do
+    gate_ci_follow viptv-org/app "$branch" "$sha" "$wt" "app checks" "iOS simulator" || exit 2
+    sha=$GATE_CI_SHA
+    rev=${sha:0:7}
+    [ "$GATE_CI" = waiting ] || break
+    echo "gate $branch $rev: iOS still pending, no macOS runner yet; every other check is green ($GATE_CI_URL). Dev builds go out now, main waits for iOS"
+    prepare_run
+    build_apk
+    dev_build_done before-ios "$sha" || exit 2
+    dev_builds
+    GATE_CI_SEEN=$sha
+    GATE_CI_WAIT=$(( deadline - $(date +%s) ))
+done
+early=
+if [ "$(cat "$(dev_build_file before-ios)" 2>/dev/null)" = "$sha" ]; then
+    early=$(dev_builds_at "$sha")
+    early=${early:-no target}
+fi
 case $GATE_CI in
-    failure) echo "RED $rev: app checks failed on CI ($GATE_CI_URL)"; exit 1 ;;
-    pending) echo "gate $branch $rev: app checks still running on CI ($GATE_CI_URL); main untouched, rerun the gate once it finishes"; exit 5 ;;
+    failure) echo "RED $rev: app checks failed on CI ($GATE_CI_URL)${early:+; its dev builds went out while iOS was pending and stay on $early until the next gate; main stays where it is}"; exit 1 ;;
+    pending) echo "gate $branch $rev: app checks still running on CI ($GATE_CI_URL)${early:+; dev builds are out on $early}; main untouched, rerun the gate once it finishes"; exit 5 ;;
+    starved) echo "gate $branch $rev: app checks gave up waiting for a macOS runner ($GATE_CI_URL)${early:+; dev builds are out on $early}; main untouched: gh run rerun ${GATE_CI_URL##*/} -R viptv-org/app --failed, then rerun the gate"; exit 5 ;;
+    success) ;;
+    *) [ -z "$early" ] || { echo "gate $branch $rev: app checks are $GATE_CI on CI ($GATE_CI_URL) and iOS never passed; dev builds are out on $early; main untouched: re-run app checks for this commit, then rerun the gate"; exit 5; } ;;
 esac
-gate_logs app "$sha" || exit 2
-run=$GATE_LOG_DIR
-
-# kmp.sh reads the app checkout from its config; this copy's config points it at the gate worktree.
-mkdir -p "$run/kmp" && cp "$ORG_ROOT/.kmp-dev/kmp.sh" "$run/kmp/" || exit 2
-printf 'source %q\nKMP_APP=%q\n' "$ORG_ROOT/.kmp-dev/config.env" "$wt" > "$run/kmp/config.env" || exit 2
-kmp="$run/kmp/kmp.sh"
-
-"$WS_ROOT/scripts/agents/lib/prune-targets.sh" || true
-export RUSTUP_TOOLCHAIN=1.98.0 JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 LC_ALL=C VIPTV_PLAYBACK_GATEWAY=$ORG_ROOT/playback-gateway
+prepare_run
 if [ "$GATE_CI" = success ]; then
     echo "gate $branch $rev: app checks green on CI ($GATE_CI_URL)"
     passed="CI app checks ($GATE_CI_URL)"
@@ -69,24 +161,8 @@ else
     [ $code = 0 ] || { echo "RED $rev: desktopTest or web compile failed (see $run/desktopTest.log)"; exit 1; }
     passed="desktopTest, web compile"
 fi
-export RUSTUP_TOOLCHAIN=1.98
-gate_gradle "$wt" "$run/apk.log" "$WS_ROOT/scripts/agents/heavy.sh" bash "$kmp" build apk || { echo "RED $rev: APK build failed (see $run/apk.log)"; exit 3; }
-[ "$(readlink "$apk_dir/latest.apk")" = "viptv-kmp-${sha:0:12}.apk" ] || { echo "RED $rev: latest.apk is $(readlink "$apk_dir/latest.apk"), not the tested $sha"; exit 3; }
-echo "APK built from $sha"
+build_apk
 n=$(( $(git tag -l "good/$(date -u +%F)-*" | wc -l) + 1 )); tag=good/$(date -u +%F)-$n
 git tag -a $tag -m "Green batch: $passed and APK passed at $rev" "$sha" && git push -q origin $tag && echo "GREEN $rev tagged $tag"
 "$WS_ROOT/scripts/agents/promote.sh" app "$sha" "$tag" || echo "Promote failed: main not moved"
-# A daemon started under flock inherits the lock fd and holds it forever.
-"$HOME/.local/android-sdk/platform-tools/adb" start-server >/dev/null 2>&1 8>&-
-flock /tmp/viptv-emulator.lock bash "$kmp" install-apk emulator-5580 > "$run/install.log" 2>&1 && echo "TV installed $(readlink "$apk_dir/latest.apk")" || echo "TV install failed: $(tail -1 "$run/install.log") (systemctl --user is-active serve-avd-emulator.service)"
-bash "$kmp" publish-update > "$run/publish.log" 2>&1 && echo "Published update feed: $(tail -1 "$run/publish.log")" || echo "Publish failed: see $run/publish.log"
-gate_gradle "$wt" "$run/desktop-publish.log" "$WS_ROOT/scripts/agents/heavy.sh" bash "$WS_ROOT/scripts/agents/publish-desktop-update.sh" "$wt" \
-    && echo "Desktop feed: $(tail -1 "$run/desktop-publish.log")" || echo "Desktop publish failed: see $run/desktop-publish.log"
-
-export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 RUSTUP_TOOLCHAIN=1.98.0
-(
-    exec 6>>"$state/.web-build.lock"
-    flock 6
-    gate_gradle "$wt" "$run/web.log" "$WS_ROOT/scripts/agents/heavy.sh" bash "$kmp" build web
-) || echo "Web build failed: see $run/web.log"
-[ "$(cat "$state/web/REVISION" 2>/dev/null)" = "$sha" ] && echo "Web app rebuilt from $sha" || echo "Web REVISION is $(cat "$state/web/REVISION" 2>/dev/null), not the tested $sha"
+dev_builds

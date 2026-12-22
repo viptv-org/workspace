@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks web-sync.sh against scratch app repositories and a fake kmp.sh: it
 # builds the dev web app from the latest good/* tag, never from untested main;
-# leaves the main app clone untouched; skips when the web app already carries
+# keeps a web app the gate built from a newer commit; leaves the main app clone untouched; skips when the web app already carries
 # that revision; skips while the gate holds the web build lock; leaves the
 # staged revision alone when a build fails or no good tag exists; and the app
 # gate takes the same lock around its web build.
@@ -81,6 +81,16 @@ run
 [ $code = 0 ] || fail "web-sync exited $code: $out"
 grep -q "kmp build web" "$FAKE_LOG" && fail "web-sync rebuilt a current web app: $(cat "$FAKE_LOG")"
 grep -qi 'current' <<<"$out" || fail "web-sync did not report the current revision: $out"
+
+echo "keeps a web app the gate built from a commit newer than the tag:"
+printf '%s\n' "$c3" > "$state/web/REVISION"
+run
+[ $code = 0 ] || fail "web-sync exited $code: $out"
+grep -q "kmp build web" "$FAKE_LOG" && fail "web-sync put $c2 over the newer $c3: $(cat "$FAKE_LOG")"
+[ "$(cat "$state/web/REVISION")" = "$c3" ] || fail "web-sync moved the web app back to $(cat "$state/web/REVISION")"
+printf '%s\n' "$c1" > "$state/web/REVISION"
+run
+[ "$(cat "$state/web/REVISION")" = "$c2" ] || fail "web-sync left the older $c1 in place of $c2"
 
 echo "skips while the gate holds the web build lock:"
 printf 'old\n' > "$state/web/REVISION"

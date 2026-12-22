@@ -2,6 +2,7 @@
 # Keep the dev web app on the latest gate-tested app revision (the newest
 # good/* tag), building in its own detached worktree so the main app clone
 # stays on main; the dev kmp.sh stages the bundle into the k3s backend volume.
+# A web app the gate already built from a commit newer than that tag stays.
 # Shares <state>/.web-build.lock with the app gate, so neither builder can
 # overwrite the other's staged bundle; a held lock skips the timer.
 #
@@ -39,6 +40,10 @@ target=$(git -C "$app" rev-parse --verify "refs/tags/$tag^{commit}") || exit 1
 rev=$(cat "$state/web/REVISION" 2>/dev/null || true)
 if [ "$rev" = "$target" ]; then
     echo "web sync: current $tag ${target:0:7}"
+    exit 0
+fi
+if [ -n "$rev" ] && git -C "$app" merge-base --is-ancestor "$target" "$rev" 2>/dev/null; then
+    echo "web sync: dev web is at ${rev:0:7}, newer than $tag ${target:0:7}; leaving it"
     exit 0
 fi
 
