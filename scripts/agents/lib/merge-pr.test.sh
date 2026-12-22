@@ -34,8 +34,10 @@ done
 cat > "$tmp/bin/gh" <<'SH'
 #!/usr/bin/env bash
 case "$*" in
+"pr view "*"--json headRefOid --jq .headRefOid") echo head ;;
 "pr view "*) jq -nr --arg base "$(cat "$FAKE/base")" '{headRefOid: "head", headRefName: "feat/1", baseRefName: $base} | "\(.headRefOid) \(.headRefName) \(.baseRefName)"' ;;
 "pr checks "*) cat "$FAKE/checks" ;;
+"run list "*) echo '[]' ;;
 "api -X PUT "*/merge*) [ ! -e "$FAKE/refuse" ] || { echo 'HTTP 409'; exit 1; }; echo "true $(cat "$FAKE/merged")" ;;
 */force-cancel*) id=${2%/force-cancel}; echo "${id##*/}" >> "$FAKE/ended" ;;
 "api "*'?branch='*) [ ! -e "$FAKE/unreadable" ] || exit 1; jq -r "$4" "$FAKE/runs" ;;
