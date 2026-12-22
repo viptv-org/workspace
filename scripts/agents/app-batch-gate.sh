@@ -5,7 +5,7 @@
 # checks" run on that exact SHA: green -> build the release APK there; red ->
 # RED; still running -> wait (lib/gate-ci.sh); cancelled with a newer edge
 # commit -> move to it and wait for its run (up to GATE_CI_MOVES, default 2);
-# no result -> run desktopTest and the web compile here first. Replaced edge
+# no result -> compile desktopTest and web, then run the desktop test shards here. Replaced edge
 # runs of app checks and iOS simulator are ended. A green APK build -> tag
 # good/<date>-<n>, promote edge to main (fast-forward, closing the promoted
 # PRs' issues), then the private post-merge steps (TV emulator install, Android
