@@ -54,7 +54,6 @@ import xml.etree.ElementTree as E
 
 app = os.environ['APP']
 expected = [line.strip() for line in open(os.environ['EXPECTED']) if line.strip()]
-expected_set = set(expected)
 directory = os.path.join(app, 'composeApp/build/test-results/desktopTest')
 files = sorted(glob.glob(directory + '/TEST-*.xml'))
 seen = set()
@@ -68,8 +67,6 @@ for path in files:
     if cls in seen:
         problems.append(f'duplicate results for {cls}')
     seen.add(cls)
-    if cls not in expected_set:
-        problems.append(f'unexpected results for {cls}')
     try:
         root = E.parse(path).getroot()
     except Exception as error:

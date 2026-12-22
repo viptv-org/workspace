@@ -52,8 +52,8 @@ gate_logs app "$sha" || exit 2
 run=$GATE_LOG_DIR
 
 # kmp.sh reads the app checkout from its config; this copy's config points it at the gate worktree.
-mkdir -p "$run/kmp" && cp "$WS_ROOT/.kmp-dev/kmp.sh" "$run/kmp/" || exit 2
-printf 'source %q\nKMP_APP=%q\n' "$WS_ROOT/.kmp-dev/config.env" "$wt" > "$run/kmp/config.env" || exit 2
+mkdir -p "$run/kmp" && cp "$ORG_ROOT/.kmp-dev/kmp.sh" "$run/kmp/" || exit 2
+printf 'source %q\nKMP_APP=%q\n' "$ORG_ROOT/.kmp-dev/config.env" "$wt" > "$run/kmp/config.env" || exit 2
 kmp="$run/kmp/kmp.sh"
 
 "$WS_ROOT/scripts/agents/lib/prune-targets.sh" || true
