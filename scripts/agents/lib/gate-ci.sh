@@ -22,14 +22,17 @@
 # they test a merge commit, not the SHA. GATE_GH replaces the gh command; the
 # test is lib/gate-ci.test.sh.
 #
-# A gate that can use a commit before a scarce runner is free sets
-# GATE_CI_SCARCE to the workflow that needs that runner and GATE_CI_SCARCE_JOB
-# to the job of <workflow> that waits for it. GATE_CI then also becomes:
+# A gate whose workflow waits for a scarce runner sets GATE_CI_SCARCE to the
+# workflow that needs that runner and GATE_CI_SCARCE_JOB to the job of <workflow>
+# that waits for it. GATE_CI is then failure as soon as any other job of
+# <workflow> failed, and can also become:
 #   waiting  every other job of <workflow> is green and the scarce run never got
-#            a runner; not reported for the commit in GATE_CI_SEEN, which is
-#            waited for like any other
-#   starved  the same, but <workflow> gave up on the runner and failed: only
-#            re-running its failed jobs can turn it green (GATE_CI_SEEN only)
+#            a runner; not reported for the commit in GATE_CI_SEEN (or any, with
+#            GATE_CI_SEEN=all), which is waited for like any other
+#   starved  <workflow> failed, but only for want of the scarce run's result: it
+#            has none yet, or it passed since. Re-running can turn it green
+# GATE_CI_SCARCE_STATE and GATE_CI_SCARCE_RUN then hold what gate_ci_scarce_left
+# found, for the gate's message.
 
 gate_ci_poll() {
     local slug=$1 workflow=$2 sha=$3 runs
@@ -53,47 +56,72 @@ gate_ci_poll() {
 }
 
 # gate_ci_run_state <slug> <workflow> <sha>: what the workflow's own run on that
-# commit is doing, from its jobs: success, waiting (no runner yet, or GitHub gave
-# up looking for one), running, failed, cancelled, none or unreadable. GitHub
-# concludes a run that never got a runner as a failure, so the run's conclusion
-# alone can't tell it from a red one. A failed attempt that is being re-run is
-# running, whether or not the new attempt has a runner.
+# commit is doing, and its id. GitHub concludes a run that never got a runner as a
+# failure, so the state comes from its jobs:
+#   success    none    unreadable
+#   waiting    no runner yet, or GitHub gave up looking for one
+#   evicted    cancelled before it got a runner
+#   running    on a runner
+#   cancelled  somebody or a newer run cancelled it on its runner
+#   rerunning  an attempt failed and another one is unfinished
+#   failed     a job failed, or was stopped on its runner by anything but a cancel
 gate_ci_run_state() {
-    local slug=$1 workflow=$2 sha=$3 run id attempt status conclusion jobs failed ran idle job notes
+    local slug=$1 workflow=$2 sha=$3 run id attempt status conclusion jobs failed ran idle stopped job notes
     run=$(${GATE_GH:-gh} api "repos/$slug/actions/runs?head_sha=$sha&per_page=100" \
-        --jq "[.workflow_runs[] | select(.name == \"$workflow\" and .event != \"pull_request\")] | sort_by(.id) | (map(select(.conclusion == \"success\")) | last) // last // empty | \"\(.id) \(.run_attempt) \(.status) \(.conclusion // \"-\")\"") || { echo unreadable; return; }
-    [ -n "$run" ] || { echo none; return; }
+        --jq "[.workflow_runs[] | select(.name == \"$workflow\" and .event != \"pull_request\")] | sort_by(.id) | (map(select(.conclusion == \"success\")) | last) // last // empty | \"\(.id) \(.run_attempt) \(.status) \(.conclusion // \"-\")\"") || { echo unreadable -; return; }
+    [ -n "$run" ] || { echo none -; return; }
     read -r id attempt status conclusion <<< "$run"
-    [ "$conclusion" != success ] || { echo success; return; }
+    [ "$conclusion" != success ] || { echo "success $id"; return; }
     jobs=$(${GATE_GH:-gh} api "repos/$slug/actions/runs/$id/jobs?filter=all&per_page=100" \
-        --jq '.jobs[] | select(.conclusion != "skipped") | "\(.run_attempt) \(.id) \(.conclusion // "-") \(if (.runner_id // 0) > 0 or ((.steps // []) | length) > 0 then "ran" else "idle" end)"') || { echo unreadable; return; }
-    read -r failed ran idle <<< "$(awk -v attempt="$attempt" '
+        --jq '.jobs[] | select(.conclusion != "skipped") | "\(.run_attempt) \(.id) \(.conclusion // "-") \(if (.runner_id // 0) > 0 or ((.steps // []) | length) > 0 then "ran" else "idle" end)"') || { echo "unreadable $id"; return; }
+    IFS=, read -r failed ran idle stopped <<< "$(awk -v attempt="$attempt" '
         $4 == "ran" && ($3 == "failure" || $3 == "timed_out") { failed = 1 }
         $1 == attempt && $4 == "ran" { ran = 1 }
         $1 == attempt && $4 == "idle" && $3 == "cancelled" { idle = idle " " $2 }
-        END { print failed + 0, ran + 0, idle }' <<< "$jobs")"
+        $1 == attempt && $4 == "ran" && $3 == "cancelled" { stopped = stopped " " $2 }
+        END { print failed + 0 "," ran + 0 "," idle "," stopped }' <<< "$jobs")"
     if [ "$status" != completed ]; then
-        if [ "$failed$ran" = 00 ]; then echo waiting; else echo running; fi
+        case $failed$ran in 00) echo "waiting $id" ;; 01) echo "running $id" ;; *) echo "rerunning $id" ;; esac
         return
     fi
-    [ "$failed" = 0 ] || { echo failed; return; }
+    [ "$failed" = 0 ] || { echo "failed $id"; return; }
     for job in $idle; do
-        notes=$(${GATE_GH:-gh} api "repos/$slug/check-runs/$job/annotations" --jq '.[].message') || { echo unreadable; return; }
-        case $notes in *"was not acquired by Runner"*) echo waiting; return ;; esac
+        notes=$(${GATE_GH:-gh} api "repos/$slug/check-runs/$job/annotations" --jq '.[].message') || { echo "unreadable $id"; return; }
+        case $notes in *"was not acquired by Runner"*) echo "waiting $id"; return ;; esac
     done
-    if [ "$conclusion" = cancelled ]; then echo cancelled; else echo failed; fi
+    for job in $stopped; do
+        notes=$(${GATE_GH:-gh} api "repos/$slug/check-runs/$job/annotations" --jq '.[].message') || { echo "unreadable $id"; return; }
+        case $notes in *"The run was canceled"*|*"higher priority waiting request"*) echo "cancelled $id"; return ;; esac
+    done
+    if [ "$conclusion$ran" = cancelled0 ]; then echo "evicted $id"; else echo "failed $id"; fi
 }
 
-# gate_ci_only_scarce <slug> <workflow> <sha> <run id>: whether that run of the
-# workflow lacks nothing but the scarce run, and that one has no runner.
-gate_ci_only_scarce() {
-    local slug=$1 workflow=$2 sha=$3 id=$4 ready
-    [ -n "${GATE_CI_SCARCE:-}" ] && [ -n "${GATE_CI_SCARCE_JOB:-}" ] || return 1
-    case $id in ''|*[!0-9]*) return 1 ;; esac
-    ready=$(${GATE_GH:-gh} api "repos/$slug/actions/runs/$id/jobs?filter=latest&per_page=100" \
-        --jq "(.jobs | length) == .total_count and any(.jobs[]; .name == \"$GATE_CI_SCARCE_JOB\") and ([.jobs[] | select(.name != \"$GATE_CI_SCARCE_JOB\" and .name != \"$workflow\")] | length > 0 and all(.[]; .conclusion == \"success\" or .conclusion == \"skipped\"))") || return 1
-    [ "$ready" = true ] || return 1
-    [ "$(gate_ci_run_state "$slug" "$GATE_CI_SCARCE" "$sha")" = waiting ]
+# gate_ci_scarce_left <slug> <workflow> <sha> <run id>: gate_ci_run_state of the
+# scarce run when that run of the workflow lacks nothing else; otherwise broken
+# (another job failed), other (another job isn't green) or unreadable.
+gate_ci_scarce_left() {
+    local slug=$1 workflow=$2 sha=$3 id=$4 rest
+    case $id in ''|*[!0-9]*) echo other -; return ;; esac
+    rest=$(${GATE_GH:-gh} api "repos/$slug/actions/runs/$id/jobs?filter=latest&per_page=100" \
+        --jq "[.jobs[] | select(.name != \"$GATE_CI_SCARCE_JOB\" and .name != \"$workflow\")] as \$rest | if any(\$rest[]; .conclusion == \"failure\" or .conclusion == \"timed_out\") then \"broken\" elif (.jobs | length) == .total_count and any(.jobs[]; .name == \"$GATE_CI_SCARCE_JOB\") and (\$rest | length > 0 and all(.[]; .conclusion == \"success\" or .conclusion == \"skipped\")) then \"green\" else \"other\" end") || rest=unreadable
+    [ "$rest" = green ] || { echo "$rest -"; return; }
+    gate_ci_run_state "$slug" "$GATE_CI_SCARCE" "$sha"
+}
+
+gate_ci_weigh_scarce() {
+    local seen=
+    GATE_CI_SCARCE_STATE= GATE_CI_SCARCE_RUN=
+    [ -n "${GATE_CI_SCARCE:-}" ] && [ -n "${GATE_CI_SCARCE_JOB:-}" ] || return 0
+    case ${GATE_CI_SEEN:-} in "$3"|all) seen=1 ;; esac
+    read -r GATE_CI_SCARCE_STATE GATE_CI_SCARCE_RUN <<< "$(gate_ci_scarce_left "$1" "$2" "$3" "${GATE_CI_URL##*/}")"
+    case $GATE_CI:$GATE_CI_SCARCE_STATE in
+        *:waiting)
+            if [ -z "$seen" ]; then GATE_CI=waiting
+            elif [ "$GATE_CI" = failure ]; then GATE_CI=starved; fi ;;
+        pending:broken) GATE_CI=failure ;;
+        failure:unreadable) GATE_CI=pending ;;
+        failure:evicted|failure:running|failure:cancelled|failure:success|failure:none) GATE_CI=starved ;;
+    esac
 }
 
 gate_ci() {
@@ -107,13 +135,7 @@ gate_ci() {
         if [ "$GATE_CI" = none ] && [ $(( $(date +%s) - committed )) -lt "${GATE_CI_APPEAR:-600}" ]; then
             GATE_CI=pending
         fi
-        case $GATE_CI in
-        pending|failure)
-            if gate_ci_only_scarce "$slug" "$workflow" "$sha" "${GATE_CI_URL##*/}"; then
-                if [ "${GATE_CI_SEEN:-}" != "$sha" ]; then GATE_CI=waiting
-                elif [ "$GATE_CI" = failure ]; then GATE_CI=starved; fi
-            fi ;;
-        esac
+        case $GATE_CI in pending|failure) gate_ci_weigh_scarce "$slug" "$workflow" "$sha" ;; esac
         [ "$GATE_CI" = pending ] || break
         [ "$(date +%s)" -lt "$deadline" ] || break
         sleep "${GATE_CI_POLL:-60}"

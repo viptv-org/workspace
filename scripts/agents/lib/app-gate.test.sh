@@ -144,7 +144,7 @@ case $1 in
         GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; tagged 0; went_out "$c1" "$c0"
     done
 
-    for app in job-left:5 job-red:5 red:1; do
+    for app in job-left:5 job-red:1 gave-up-red:1 red:1; do
         scene "another check not green (${app%:*}): nothing goes out"
         fake_checks "$c1" 10 "${app%:*}" queued
         GATE_CI_WAIT=0 gate; exits "${app#*:}"; main_at "$c0"; tagged 0; went_out "$c1" "$c0"
@@ -194,13 +194,41 @@ case $1 in
     fake_checks "$c1" 10 ios-left queued
     GATE_EARLY_DEV_BUILD=0 GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; went_out "$c1" "$c0"
     fake_checks "$c1" 10 gave-up lost
-    GATE_EARLY_DEV_BUILD=0 gate; exits 1; main_at "$c0"; went_out "$c1" "$c0"
+    GATE_EARLY_DEV_BUILD=0 gate; exits 5; main_at "$c0"; went_out "$c1" "$c0"
+    says 'no verdict yet, app checks gave up waiting for a macOS runner'
 
     scene "app checks gave up on the runner: dev builds out, not RED, main stays"
     fake_checks "$c1" 10 gave-up lost
     GATE_CI_WAIT=30 gate; exits 5; main_at "$c0"; tagged 0; went_out "$c1" "$c0" $all
     says 'gh run rerun 10 -R viptv-org/app --failed'
     grep -q '^RED' "$tmp/out" && fail "a commit without a runner was called RED"
+
+    app_rerun='main untouched: gh run rerun 10 -R viptv-org/app --failed, then rerun the gate'
+    ios_rerun='main untouched: gh run rerun 11 -R viptv-org/app, then gh run rerun 10 -R viptv-org/app --failed, then rerun the gate'
+    while IFS='|' read -r ios text; do
+        scene "app checks gave up, iOS $ios: no verdict, nothing goes out"
+        fake_checks "$c1" 10 gave-up "$ios"
+        GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; tagged 0; went_out "$c1" "$c0"; says "$text"
+        grep -qE '^(RED|GREEN)' "$tmp/out" && fail "a commit without an iOS result got a verdict"
+    done <<SCENES
+evicted|iOS was cancelled before it got a macOS runner .*$app_rerun
+withdrawn|iOS was cancelled before it got a macOS runner .*$app_rerun
+running|iOS is still running on a Mac .*$app_rerun
+stopped|it was cancelled after it had started on a Mac .*$ios_rerun
+green|gave up before iOS passed .*$app_rerun
+none|found no iOS run for this commit .*a newer edge commit gets its own
+SCENES
+
+    for ios in red red-requeued overran; do
+        scene "app checks gave up, iOS $ios: RED"
+        fake_checks "$c1" 10 gave-up "$ios"
+        GATE_CI_WAIT=0 gate; exits 1; main_at "$c0"; tagged 0; went_out "$c1" "$c0"; says "^RED ${c1:0:7}: app checks failed on CI"
+    done
+
+    scene "app checks failed but GitHub does not list its jobs: not RED"
+    fake_checks "$c1" 10 gave-up running
+    rm "$FAKE_GITHUB/jobs-10"
+    GATE_CI_WAIT=0 gate; exits 5; went_out "$c1" "$c0"; says 'app checks unknown, GitHub did not answer'
 
     scene "app checks cancelled after the dev builds: no local suite, main stays"
     fake_checks "$c1" 10 ios-left queued

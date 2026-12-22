@@ -252,16 +252,21 @@ echo "a run that lacks a runner is told apart:"
     export GATE_CI_WAIT=0 GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run"
     n=0 bad=0
     # expect <app checks> <ios> <run state> <verdict> <verdict once the commit was seen>
+    # Rows run eight at a time, each against its own fake GitHub.
     expect() {
-        local state first seen
         n=$((n + 1))
-        fake_github "$tmp/github-$n"
+        row "$n" "$@" > "$tmp/row-$n" 2>&1 &
+        [ $((n % 8)) != 0 ] || wait
+    }
+    row() {
+        local state first seen
+        fake_github "$tmp/github-$1"; shift
         fake_checks "$old" 40 "$1" "$2"
-        state=$(gate_ci_run_state owner/app "iOS simulator" "$old")
+        state=$(gate_ci_run_state owner/app "iOS simulator" "$old"); state=${state% *}
         gate_ci owner/app "app checks" "$old" "$tmp/clone"; first=$GATE_CI
         GATE_CI_SEEN=$old gate_ci owner/app "app checks" "$old" "$tmp/clone"; seen=$GATE_CI
         echo "  $1 + $2: run $state, verdict $first, once seen $seen"
-        [ "$state $first $seen" = "$3 $4 $5" ] || { echo "FAIL: $1 + $2: expected $3 $4 $5" >&2; bad=1; }
+        [ "$state $first $seen" = "$3 $4 $5" ] || echo "FAIL: $1 + $2: expected $3 $4 $5"
     }
     expect ios-left  queued       waiting   waiting   pending
     expect ios-left  behind       waiting   waiting   pending
@@ -269,20 +274,39 @@ echo "a run that lacks a runner is told apart:"
     expect ios-left  requeued     waiting   waiting   pending
     expect ios-left  running      running   pending   pending
     expect ios-left  red          failed    pending   pending
-    expect ios-left  red-requeued running   pending   pending
-    expect ios-left  evicted      cancelled pending   pending
+    expect ios-left  red-requeued rerunning pending   pending
+    expect ios-left  evicted      evicted   pending   pending
+    expect ios-left  withdrawn    evicted   pending   pending
     expect ios-left  stopped      cancelled pending   pending
+    expect ios-left  overran      failed    pending   pending
     expect ios-left  green        success   pending   pending
     expect ios-left  none         none      pending   pending
     expect job-left  queued       waiting   pending   pending
-    expect job-red   queued       waiting   pending   pending
+    expect job-red   queued       waiting   failure   failure
     expect gave-up   lost         waiting   waiting   starved
     expect gave-up   queued       waiting   waiting   starved
+    expect gave-up   behind       waiting   waiting   starved
+    expect gave-up   evicted      evicted   starved   starved
+    expect gave-up   withdrawn    evicted   starved   starved
+    expect gave-up   running      running   starved   starved
+    expect gave-up   stopped      cancelled starved   starved
+    expect gave-up   green        success   starved   starved
+    expect gave-up   none         none      starved   starved
     expect gave-up   red          failed    failure   failure
-    expect gave-up   evicted      cancelled failure   failure
+    expect gave-up   red-requeued rerunning failure   failure
+    expect gave-up   overran      failed    failure   failure
+    expect gave-up-red queued     waiting   failure   failure
+    expect gave-up-red running    running   failure   failure
+    expect gave-up-red evicted    evicted   failure   failure
     expect red       queued       waiting   failure   failure
     expect cancelled queued       waiting   cancelled cancelled
     expect green     green        success   success   success
+
+    wait
+    rows=$(for r in $(seq "$n"); do cat "$tmp/row-$r"; done)
+    echo "$rows"
+    [ "$(grep -c 'once seen' <<< "$rows")" = "$n" ] || { echo "FAIL: some rows printed nothing" >&2; bad=1; }
+    ! grep -q '^FAIL' <<< "$rows" || bad=1
 
     # side_by_side <old's app checks> <old's ios> <new's app checks> <new's ios> <old's verdict> <new's verdict>
     side_by_side() {
@@ -310,7 +334,15 @@ echo "a run that lacks a runner is told apart:"
     rm "$FAKE_GITHUB/notes-4101"
     gate_ci owner/app "app checks" "$old" "$tmp/clone" 2>/dev/null
     [ "$GATE_CI" = pending ] || { echo "FAIL: unreadable annotations gave $GATE_CI, expected pending" >&2; bad=1; }
+    for missing in jobs-40 jobs-41 notes-4101; do
+        fake_checks "$old" 40 gave-up stopped
+        rm "$FAKE_GITHUB/$missing"
+        gate_ci owner/app "app checks" "$old" "$tmp/clone" 2>/dev/null
+        [ "$GATE_CI" = pending ] || { echo "FAIL: a failed run without a readable $missing gave $GATE_CI, expected pending" >&2; bad=1; }
+    done
     fake_checks "$old" 40 ios-left queued
+    GATE_CI_SEEN=all gate_ci owner/app "app checks" "$old" "$tmp/clone"
+    [ "$GATE_CI" = pending ] || { echo "FAIL: with GATE_CI_SEEN=all the verdict is $GATE_CI, expected pending" >&2; bad=1; }
     unset GATE_CI_SCARCE
     gate_ci owner/app "app checks" "$old" "$tmp/clone"
     [ "$GATE_CI" = pending ] || { echo "FAIL: without GATE_CI_SCARCE the verdict is $GATE_CI, expected pending" >&2; bad=1; }
