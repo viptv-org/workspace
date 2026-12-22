@@ -69,7 +69,8 @@ gh pr create --base <base> --title "<imperative summary>" --body-file /tmp/pr.md
 ```
 
 **Merge.** `scripts/agents/merge-pr.sh <repo> <pr>` merges with the repo's
-method once the check is green, and removes the worktree and branches only
+method once the repo's full check is listed on the PR and green
+(`scripts/agents/lib/pr-green.sh`), and removes the worktree and branches only
 after GitHub confirms the merge. In `app` and `backend` the batch gate tests
 `edge` and `scripts/agents/promote.sh` fast-forwards green commits to `main`,
 tags them `good/<YYYY-MM-DD>-<n>` (app) and closes their issues. Only promoted

@@ -8,9 +8,9 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
 . "$here/lib/gate-run.sh"
 . "$here/lib/gate-ci.sh"
+. "$here/lib/pr-green.sh"
 read -r head branch base < <(gh pr view "$pr" -R "viptv-org/$repo" --json headRefOid,headRefName,baseRefName --jq '"\(.headRefOid) \(.headRefName) \(.baseRefName)"')
-checks=$(gh pr checks "$pr" -R "viptv-org/$repo" --json name,bucket --jq '[.[]|select(.bucket!="pass" and .bucket!="skipping" and ((.bucket=="cancel" and (.name|contains("${{"))) | not))|"\(.name)=\(.bucket)"]|join(" ")' 2>/dev/null || true)
-[ -z "$checks" ] || [ "${FORCE:-}" = 1 ] || { echo "NOT merged $repo#$pr: checks not green: $checks (FORCE=1 overrides)" >&2; exit 2; }
+checks=$(pr_green "$repo" "$pr") || [ "${FORCE:-}" = 1 ] || { echo "NOT merged $repo#$pr: checks not green: $checks (FORCE=1 overrides)" >&2; exit 2; }
 method=merge; case $repo in backend|design) method=squash ;; esac
 merged=$(gh api -X PUT "repos/viptv-org/$repo/pulls/$pr/merge" -f merge_method=$method -f sha="$head" --jq '"\(.merged) \(.sha)"' 2>&1) || true
 [ "${merged%% *}" = true ] || { echo "NOT merged $repo#$pr: $merged" >&2; exit 1; }

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Whether a PR's checks allow a merge. Source this file, then:
+#
+#   pr_green <repo> <pr>   prints one line, exits 0 only for "green"
+#
+# "waiting: ..."     a check is unfinished or cancelled, or the repo's full check isn't listed
+# "failed: ..."      everything finished and something isn't green
+# "unreadable: ..."  GitHub didn't list the checks
+#
+# GitHub lists no jobs of a workflow run that waits for its concurrency group, so
+# passing checks prove nothing until the full check is among them. A job that never
+# got a runner shows as cancelled until it is re-queued.
+
+pr_full_check() {
+    case $1 in
+        app) echo 'app checks' ;;
+        backend) echo 'backend checks' ;;
+        core) echo 'core checks' ;;
+        tv-web) echo checks ;;
+        workspace) echo 'script tests' ;;
+        design|playback-gateway|video) ;;
+        *) return 1 ;;
+    esac
+}
+
+pr_green() {
+    local repo=$1 pr=$2 full list error line
+    full=$(pr_full_check "$repo") || { echo "unreadable: no full check is known for $repo"; return 1; }
+    error=$(mktemp)
+    list=$(gh pr checks "$pr" -R "viptv-org/$repo" --json name,bucket 2>"$error") || true
+    if [ -z "$list" ] && [ -z "$full" ] && grep -q '^no checks reported' "$error"; then list='[]'; fi
+    rm -f "$error"
+    line=$(jq -r --arg full "$full" '
+        map(select((.bucket == "cancel" and (.name | contains("${{"))) | not)) as $all
+        | def named($buckets): [$all[] | select(.bucket as $b | $buckets | index($b)) | "\(.name)=\(.bucket)"] | join(", ");
+        if any($all[]; .bucket == "pending") then "waiting: " + named(["pending"])
+        elif any($all[]; .bucket == "fail") then "failed: " + named(["fail", "cancel"])
+        elif any($all[]; .bucket == "cancel") then "waiting: " + named(["cancel"])
+        elif $full != "" and (any($all[]; .name == $full and .bucket == "pass") | not) then "waiting: \($full) has not reported"
+        else "green" end' 2>/dev/null <<<"$list") || line=
+    [ -n "$line" ] || line='unreadable: GitHub did not list the checks'
+    echo "$line"
+    [ "$line" = green ]
+}
