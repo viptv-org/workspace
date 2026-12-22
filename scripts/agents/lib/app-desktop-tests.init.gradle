@@ -1,0 +1,17 @@
+def shardRoot = System.getProperty('viptv.gate.shardRoot')
+if (shardRoot != null) {
+    gradle.beforeProject { p ->
+        def key = p.path == ':' ? 'root' : p.path.substring(1).replace(':', '/')
+        p.layout.buildDirectory.set(new File(shardRoot, "${key}/build"))
+    }
+    gradle.afterProject { p ->
+        if (p.path == ':composeApp') {
+            p.tasks.withType(org.gradle.api.tasks.testing.Test).configureEach { t ->
+                if (t.name == 'desktopTest') {
+                    t.workingDir(new File(shardRoot, 'composeApp'))
+                    t.systemProperty('viptv.testGuardrailReports', new File(shardRoot, 'composeApp/build/reports/test-guardrails').absolutePath)
+                }
+            }
+        }
+    }
+}
