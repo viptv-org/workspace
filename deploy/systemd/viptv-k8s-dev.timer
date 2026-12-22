@@ -4,7 +4,6 @@ Description=Check every 2 minutes that the VIPTV dev images and deployments are 
 [Timer]
 OnBootSec=2min
 OnUnitActiveSec=2min
-Persistent=true
 
 [Install]
 WantedBy=timers.target

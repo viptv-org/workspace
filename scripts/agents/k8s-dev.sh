@@ -273,10 +273,6 @@ rebuild_hint() {
     esac
 }
 
-has_k3s_image() {
-    "${ctr[@]}" images ls -q 2>/dev/null | grep -qxF "docker.io/$1"
-}
-
 disk_alert() {
     local node config rootfs
     node=$(k get deploy backend -o jsonpath='{.spec.template.spec.nodeSelector.kubernetes\.io/hostname}' 2>/dev/null || true)
@@ -306,8 +302,12 @@ else:
     units = {"Ki": 1024, "Mi": 1024**2, "Gi": 1024**3, "Ti": 1024**4, "Pi": 1024**5, "Ei": 1024**6,
              "K": 1000, "M": 1000**2, "G": 1000**3, "T": 1000**4, "P": 1000**5, "E": 1000**6}
     limit = float(m.group(1)) * units.get(m.group(2) or "", 1)
+margin = max(10 * 1024**3, limit * 0.2)
+tail = f"(nodefs.available {hard} on {node})"
 if free <= limit:
-    print(f"disk free {free / 1024**3:.1f} GiB at or below kubelet eviction limit {limit / 1024**3:.1f} GiB (nodefs.available {hard} on {node})")
+    print(f"disk free {free / 1024**3:.1f} GiB at or below the kubelet eviction limit {limit / 1024**3:.1f} GiB {tail}")
+elif free <= limit + margin:
+    print(f"disk free {free / 1024**3:.1f} GiB, {(free - limit) / 1024**3:.1f} GiB above the kubelet eviction limit {limit / 1024**3:.1f} GiB {tail}")
 ' "$node" "$rootfs"
 }
 
@@ -340,11 +340,15 @@ check_health() {
 }
 
 cmd_ensure_images() {
-    local kind ref revision
+    local kind ref revision images
+    if ! images=$("${ctr[@]}" images ls -q 2>/dev/null); then
+        echo "k8s-dev: could not read the k3s image list; importing nothing" >&2
+        return 1
+    fi
     for kind in backend gateway; do
         [ -s "$records/$kind-image" ] || continue
         ref=$(cat "$records/$kind-image")
-        if has_k3s_image "$ref"; then continue; fi
+        if grep -qxF "docker.io/$ref" <<<"$images"; then continue; fi
         revision=$(recorded_revision "$kind" "$ref")
         if "${builder[@]}" image inspect "docker.io/$ref" >/dev/null 2>&1; then
             import_image "$ref"

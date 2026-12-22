@@ -120,7 +120,9 @@ cat > "$tmp/bin/ctr" <<'EOF'
 #!/usr/bin/env bash
 echo "ctr $*" >> "$FAKE_LOG"
 case "$*" in
-    "images ls -q") [ -f "$FAKE_DIR/ctr-images" ] && cat "$FAKE_DIR/ctr-images" ;;
+    "images ls -q")
+        [ -z "${FAKE_CTR_LIST_FAIL:-}" ] || exit 1
+        [ -f "$FAKE_DIR/ctr-images" ] && cat "$FAKE_DIR/ctr-images" ;;
     "images label "*) [ -z "${FAKE_LABEL_FAIL:-}" ] || exit 1 ;;
     "images rm "*)
         ref=${*##* }
@@ -354,6 +356,18 @@ FAKE_LABEL_FAIL=1 run ensure-images
 [ $code != 0 ] || fail "ensure-images ignored a failed label: $out"
 grep -q 'could not label' <<<"$out" || fail "a failed label was silent or unclear: $out"
 
+echo "a failed image list aborts without importing:"
+reset_records
+printf '%s\n' "$ref_b" > "$state/k8s/backend-image"
+printf '%s\n' "$ref_g" > "$state/k8s/gateway-image"
+printf 'docker.io/%s\n' "$ref_g" > "$tmp/ctr-images"
+printf 'docker.io/%s\n' "$ref_b" > "$tmp/builder-images"
+FAKE_CTR_LIST_FAIL=1 run ensure-images
+[ $code != 0 ] || fail "a failing image list was read as healthy: $out"
+[ "$(wc -l <<<"$out")" = 1 ] || fail "expected one line when the image list cannot be read: $out"
+grep -q 'could not read the k3s image list' <<<"$out" || fail "the image list failure is unclear: $out"
+grep -qE '^podman (save|build)|^import ' "$FAKE_LOG" && fail "a failed image list still imported: $(cat "$FAKE_LOG")"
+
 echo "ensure-images rebuilds a missing gateway from the recorded commit:"
 gateway_src=$tmp/org/playback-gateway
 git init -q "$gateway_src"
@@ -426,11 +440,40 @@ FAKE_BACKEND_READY=1 FAKE_GATEWAY_READY=1 run ensure-images
 [ ! -e "$state/k8s/backend-unready-since" ] || fail "a recovered deployment kept its unhealthy marker"
 
 echo "ensure-images reports disk near the kubelet eviction limit:"
-printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"100%%"}}}\n' > "$tmp/configz.json"
+reset_records
+printf '%s\n' "$ref_b" > "$state/k8s/backend-image"
+printf '%s\n' "$ref_g" > "$state/k8s/gateway-image"
+printf 'docker.io/%s\ndocker.io/%s\n' "$ref_b" "$ref_g" > "$tmp/ctr-images"
+mapfile -t hard < <(python3 -I -c '
+import os
+root = "/var/lib/kubelet" if os.path.isdir("/var/lib/kubelet") else "/"
+st = os.statvfs(root)
+free = st.f_frsize * st.f_bavail
+Mi = 1024**2
+GiB = 1024**3
+print(f"{int((free + 2 * GiB) // Mi)}Mi")
+print(f"{int((free - 2 * GiB) // Mi)}Mi")
+print(f"{max(0, int(min(free - 11 * GiB, free * 0.6) // Mi))}Mi")
+print(int(free))
+')
+printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"%s"}}}\n' "${hard[0]}" > "$tmp/configz.json"
 run ensure-images
 [ $code = 0 ] || fail "ensure-images exited $code: $out"
 [ "$(wc -l <<<"$out")" = 1 ] || fail "expected one disk alert line: $out"
-grep -q '^k8s-dev: disk free .*eviction limit.*nodefs.available 100%' <<<"$out" || fail "the disk alert is unclear: $out"
+grep -q '^k8s-dev: disk free .* at or below the kubelet eviction limit .*nodefs.available' <<<"$out" ||
+    fail "an at-limit disk alert is unclear: $out"
+printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"%s"}}}\n' "${hard[1]}" > "$tmp/configz.json"
+run ensure-images
+[ $code = 0 ] || fail "ensure-images exited $code: $out"
+[ "$(wc -l <<<"$out")" = 1 ] || fail "expected one disk warning line: $out"
+grep -q '^k8s-dev: disk free .*, 2\.0 GiB above the kubelet eviction limit .*nodefs.available' <<<"$out" ||
+    fail "an above-limit disk warning is unclear: $out"
+if [ "${hard[3]}" -gt $((10 * 1024 * 1024 * 1024)) ]; then
+    printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"%s"}}}\n' "${hard[2]}" > "$tmp/configz.json"
+    run ensure-images
+    [ $code = 0 ] || fail "ensure-images exited $code: $out"
+    [ -z "$out" ] || fail "disk above the warning line still alerted: $out"
+fi
 
 echo "deploy pins the imported image and still prunes old ones:"
 reset_records
