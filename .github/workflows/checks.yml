@@ -1,0 +1,31 @@
+name: workspace checks
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workspace-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  script-tests:
+    name: script tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run script tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for test in scripts/agents/lib/*.test.sh; do
+              echo "=== $test"
+              bash "$test"
+          done
