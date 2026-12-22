@@ -99,6 +99,21 @@ its `native-prep` job installs `libdbus-1-dev` and Go `1.25.11`, and its
 `desktop-test` job installs `libmpv2`, `mpv` and `patchelf` and runs against the
 natives `native-prep` uploads. The runner image supplies `libGL.so.1`.
 
+### The Linux desktop update feed
+
+`scripts/agents/app-batch-gate.sh` publishes the desktop feed through
+`scripts/agents/publish-desktop-update.sh`, which packages the app's portable
+libmpv runtime and a pinned Temurin 21 JDK instead of the host's. Neither the
+host's `libmpv2`/`mpv`/`patchelf` nor its JDK reach the published image.
+
+Both inputs live in `$KMP_STATE/portable` (`VIPTV_PORTABLE_STORE` overrides it),
+keyed on what the app build reads and verified with the app's own tools before
+use: 34 MiB per runtime, 350 MiB per JDK, newest three kept. A new
+`tools/linux-mpv` recipe builds the runtime in Docker (about 20 minutes at
+`JOBS=4`) and an empty store downloads the JDK (208 MiB); a store hit adds about
+40 seconds to the gate, `tools/verify_desktop.py` alone 31 of them. The image
+must pass that verification or the script publishes nothing.
+
 ## What each repository needs
 
 | Repo | Toolchain |
