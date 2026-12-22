@@ -19,8 +19,10 @@
 # went out is RED, names where they stay, and the next gate covers the fix; a
 # commit whose dev builds went out this way never falls back to the local suite.
 # An iOS run that started, failed or was cancelled gets no early dev build.
-# When app checks failed only for want of an iOS result, that is no verdict: exit
-# 5 with the command that gets one. iOS or any other job that ran and failed is RED.
+# App checks that failed only for want of an iOS result are green once iOS passed.
+# Until then the gate waits, re-queues the iOS run when GitHub had no runner for
+# it, and ends without a verdict when the time is up: exit 5 with what is missing.
+# iOS or any other job that ran and failed is RED.
 # GATE_EARLY_DEV_BUILD=0 turns the early dev build off. No target gets the same
 # commit twice, nor an older commit over a newer one (lib/dev-builds.sh).
 #
@@ -148,26 +150,27 @@ if [ "$(cat "$(dev_build_file before-ios)" 2>/dev/null)" = "$sha" ]; then
 fi
 running="still running on CI"
 [ "$GATE_CI_SCARCE_STATE" != unreadable ] || running="unknown, GitHub did not answer"
-rerun="gh run rerun ${GATE_CI_URL##*/} -R viptv-org/app --failed"
+rerun="gh run rerun $GATE_CI_SCARCE_RUN -R viptv-org/app, then rerun the gate"
 case $GATE_CI_SCARCE_STATE in
-    running) why="gave up while iOS is still running on a Mac" ;;
-    evicted) why="gave up, iOS was cancelled before it got a macOS runner" ;;
-    cancelled) why="have no iOS result, it was cancelled after it had started on a Mac"; rerun="gh run rerun $GATE_CI_SCARCE_RUN -R viptv-org/app, then $rerun" ;;
-    success) why="gave up before iOS passed" ;;
-    none) why="found no iOS run for this commit"; rerun="a newer $branch commit gets its own" ;;
-    *) why="gave up waiting for a macOS runner" ;;
+    running) why="iOS is still running on a Mac"; rerun="rerun the gate once it finishes" ;;
+    evicted) why="iOS was cancelled before it got a macOS runner" ;;
+    cancelled) why="iOS was cancelled after it had started on a Mac" ;;
+    none) why="this commit has no iOS run"; rerun="a newer $branch commit gets its own, then rerun the gate" ;;
+    *) why="iOS still waits for a macOS runner"; rerun="rerun the gate later" ;;
 esac
+ios=
+[ "$GATE_CI_SCARCE_STATE" != success ] || ios=", iOS passed in run $GATE_CI_SCARCE_RUN"
 case $GATE_CI in
     failure) echo "RED $rev: app checks failed on CI ($GATE_CI_URL)${early:+; its dev builds went out while iOS was pending and stay on $early until the next gate; main stays where it is}"; exit 1 ;;
     pending) echo "gate $branch $rev: app checks $running ($GATE_CI_URL)${early:+; dev builds are out on $early}; main untouched, rerun the gate once it finishes"; exit 5 ;;
-    starved) echo "gate $branch $rev: no verdict yet, app checks $why ($GATE_CI_URL)${early:+; dev builds are out on $early}; main untouched: $rerun, then rerun the gate"; exit 5 ;;
+    starved) echo "gate $branch $rev: no verdict yet, $why and every other check is green ($GATE_CI_URL)${early:+; dev builds are out on $early}; main untouched: $rerun"; exit 5 ;;
     success) ;;
     *) [ -z "$early" ] || { echo "gate $branch $rev: app checks are $GATE_CI on CI ($GATE_CI_URL) and iOS never passed; dev builds are out on $early; main untouched: re-run app checks for this commit, then rerun the gate"; exit 5; } ;;
 esac
 prepare_run
 if [ "$GATE_CI" = success ]; then
-    echo "gate $branch $rev: app checks green on CI ($GATE_CI_URL)"
-    passed="CI app checks ($GATE_CI_URL)"
+    echo "gate $branch $rev: app checks green on CI ($GATE_CI_URL)$ios"
+    passed="CI app checks ($GATE_CI_URL)$ios"
 else
     echo "gate $branch $rev: desktopTest + compileKotlinWasmJs"
     gate_app_desktop_tests "$wt" "$run"

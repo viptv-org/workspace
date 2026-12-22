@@ -124,6 +124,9 @@ When a subagent reports:
    path. It refuses a PR whose checks are not green, merges with the repo's
    method, and removes the worktree and branches only after GitHub confirms
    the merge. If the check goes red, send the failure to the agent instead.
+   In `app` the iOS simulator is a check of its own next to `app checks`. When it
+   shows as cancelled because GitHub had no macOS runner, it is re-queued by itself;
+   one that a person cancelled needs `gh run rerun`.
    A merge into `app`'s `edge` also ends the unfinished `app checks` and `iOS
    simulator` runs of older `edge` commits, except those of the commit a running
    app gate tests.
@@ -152,12 +155,12 @@ sooner:
 - `app`, iOS without a macOS runner: when every other check of the commit is
   green and its iOS run never started, the gate logs `iOS still pending`, puts
   out the dev builds (TV emulator, Android and desktop feeds, web) and goes on
-  waiting; the tag and `main` move only once `app checks` is green. iOS red after
-  that is a `RED` line naming where the dev builds stay: `main` keeps its place
-  and the next gate covers the fix. `exit 5` with `no verdict yet` means `app
-  checks` failed only for want of an iOS result (no runner, still running, or
-  cancelled): run the command it prints, then the gate. Any job that ran and
-  failed is `RED`. No target gets
+  waiting, re-queueing that run whenever GitHub gives up on it; the tag and `main`
+  move only once iOS passed too. `app checks` on `edge` shows red until then. iOS red
+  after the dev builds is a `RED` line naming where they stay: `main` keeps its place
+  and the next gate covers the fix. `exit 5` with `no verdict yet` means only the iOS
+  result was missing when the time was up (no runner, still running, or cancelled):
+  do what the line says. Any job that ran and failed is `RED`. No target gets
   a commit twice or an older one over a newer one; `GATE_EARLY_DEV_BUILD=0` in the
   gate's environment turns the early dev builds off;
 - `app`: `scripts/agents/app-batch-gate.sh` builds the release APK in its own

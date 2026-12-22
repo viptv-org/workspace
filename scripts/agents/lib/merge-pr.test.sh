@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs merge-pr.sh in a scratch org against a fake gh: an app merge into edge ends
 # the unfinished runs of older edge commits, never those of the merged commit or
-# of the commit the app gate noted, and nothing while that commit isn't known.
+# of the commit the app gate noted, and nothing while that commit isn't known. A PR
+# whose checks aren't all green, or an app PR without "app checks", doesn't merge.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -34,7 +35,7 @@ cat > "$tmp/bin/gh" <<'SH'
 #!/usr/bin/env bash
 case "$*" in
 "pr view "*) jq -nr --arg base "$(cat "$FAKE/base")" '{headRefOid: "head", headRefName: "feat/1", baseRefName: $base} | "\(.headRefOid) \(.headRefName) \(.baseRefName)"' ;;
-"pr checks "*) ;;
+"pr checks "*) [ -e "$FAKE/checks" ] || { echo "no checks reported" >&2; exit 1; }; jq -r "$9" "$FAKE/checks"; exit "$(cat "$FAKE/checks-exit" 2>/dev/null || echo 0)" ;;
 "api -X PUT "*/merge*) [ ! -e "$FAKE/refuse" ] || { echo 'HTTP 409'; exit 1; }; echo "true $(cat "$FAKE/merged")" ;;
 */force-cancel*) id=${2%/force-cancel}; echo "${id##*/}" >> "$FAKE/ended" ;;
 "api "*'?branch='*) [ ! -e "$FAKE/unreadable" ] || exit 1; jq -r "$4" "$FAKE/runs" ;;
@@ -52,6 +53,15 @@ for c in "$c1" "$c2" "$c3" "$c4"; do
             '{id: $id, name: $name, head_sha: $sha, event: "push", head_branch: "edge", status: "in_progress", html_url: "https://ci/\($id)"}'
     done
 done | jq -s '{workflow_runs: .}' > "$FAKE/runs"
+
+# checks <name=bucket>...: what GitHub lists for the PR; without any, gh reports none and fails.
+checks() {
+    rm -f "$FAKE/checks" "$FAKE/checks-exit"
+    [ $# -gt 0 ] || return 0
+    printf '%s\n' "$@" | jq -Rn '[inputs | split("=") | {name: .[0], bucket: .[1]}]' > "$FAKE/checks"
+    case "$*" in *=fail*|*=pending*|*=cancel*) echo 8 > "$FAKE/checks-exit" ;; esac
+}
+checks "app checks=pass" "native/core forward only=skipping"
 
 # merges <what> <repo> <base> <merged sha> <note, - for none> <ended runs>
 merges() {
@@ -83,6 +93,32 @@ grep -q '^cleaned ' "$tmp/out" || fail "a failed fetch stopped the cleanup"
 mv "$tmp/away.git" "$tmp/app.git"
 touch "$FAKE/refuse"
 EXPECT=1 merges "a refused merge" app edge "$c3" idle ""
+
+rm "$FAKE/refuse"
+
+# refuses <what> <repo> <text>
+refuses() {
+    echo edge > "$FAKE/base"; echo "$c3" > "$FAKE/merged"
+    timeout 60 bash "$org/scripts/agents/merge-pr.sh" "$2" 1 > "$tmp/out" 2>&1; code=$?
+    echo "  $1: exit $code"
+    [ "$code" = 2 ] || fail "$1: exit $code, expected 2"
+    grep -qF -- "$3" "$tmp/out" || fail "$1: the output lacks: $3"
+}
+ios="iOS simulator app and tests"
+for bucket in pending cancel fail; do
+    checks "app checks=pass" "$ios=$bucket"
+    refuses "the simulator is $bucket" app "$ios=$bucket"
+done
+checks "desktop test shard 0=pass" "$ios=pass"
+refuses "app checks is not listed yet" app "app checks=missing"
+checks "app checks=skipping" "$ios=pass"
+refuses "app checks was skipped" app "app checks=missing"
+checks
+refuses "no checks at all" app "app checks=missing"
+FORCE=1 merges "no checks, forced" app edge "$c3" idle "10 11 20 21"
+merges "a repo without checks" backend edge "$c3" idle ""
+checks "app checks=pass" "$ios=skipping"
+merges "a simulator run that isn't needed" app edge "$c3" idle "10 11 20 21"
 
 [ "$failures" = 0 ] || { echo "$failures failure(s)" >&2; exit 1; }
 echo PASS

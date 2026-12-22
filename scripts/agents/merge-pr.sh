@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Merge a /work PR and clean up its worktree and branches only once GitHub confirms the merge.
+# An app PR merges only when "app checks" is among its checks and every check passed or was skipped.
 # An app merge into edge ends the CI runs of older edge commits, except the one the app gate tests.
 # Usage: scripts/agents/merge-pr.sh <repo> <pr>
 set -euo pipefail
@@ -9,7 +10,8 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/gate-run.sh"
 . "$here/lib/gate-ci.sh"
 read -r head branch base < <(gh pr view "$pr" -R "viptv-org/$repo" --json headRefOid,headRefName,baseRefName --jq '"\(.headRefOid) \(.headRefName) \(.baseRefName)"')
-checks=$(gh pr checks "$pr" -R "viptv-org/$repo" --json name,bucket --jq '[.[]|select(.bucket!="pass" and .bucket!="skipping" and ((.bucket=="cancel" and (.name|contains("${{"))) | not))|"\(.name)=\(.bucket)"]|join(" ")' 2>/dev/null || true)
+read -r summary checks < <(gh pr checks "$pr" -R "viptv-org/$repo" --json name,bucket --jq '(any(.[]; .name == "app checks" and .bucket == "pass") | tostring) + " " + ([.[]|select(.bucket!="pass" and .bucket!="skipping" and ((.bucket=="cancel" and (.name|contains("${{"))) | not))|"\(.name)=\(.bucket)"]|join(" "))' 2>/dev/null) || true
+[ "$repo" != app ] || [ "${summary:-}" = true ] || checks="${checks:-app checks=missing}"
 [ -z "$checks" ] || [ "${FORCE:-}" = 1 ] || { echo "NOT merged $repo#$pr: checks not green: $checks (FORCE=1 overrides)" >&2; exit 2; }
 method=merge; case $repo in backend|design) method=squash ;; esac
 merged=$(gh api -X PUT "repos/viptv-org/$repo/pulls/$pr/merge" -f merge_method=$method -f sha="$head" --jq '"\(.merged) \(.sha)"' 2>&1) || true
