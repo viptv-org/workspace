@@ -3,12 +3,13 @@
 #
 #   pr_green <repo> <pr>   prints one line, exits 0 only for "green"
 #
-# "waiting: ..."     a check is unfinished, or the repo's full check isn't listed
+# "waiting: ..."     a check is unfinished or cancelled, or the repo's full check isn't listed
 # "failed: ..."      everything finished and something isn't green
 # "unreadable: ..."  GitHub didn't list the checks
 #
 # GitHub lists no jobs of a workflow run that waits for its concurrency group, so
-# passing checks prove nothing until the full check is among them.
+# passing checks prove nothing until the full check is among them. A job that never
+# got a runner shows as cancelled until it is re-queued.
 
 pr_full_check() {
     case $1 in
@@ -33,7 +34,8 @@ pr_green() {
         map(select((.bucket == "cancel" and (.name | contains("${{"))) | not)) as $all
         | def named($buckets): [$all[] | select(.bucket as $b | $buckets | index($b)) | "\(.name)=\(.bucket)"] | join(", ");
         if any($all[]; .bucket == "pending") then "waiting: " + named(["pending"])
-        elif any($all[]; .bucket == "fail" or .bucket == "cancel") then "failed: " + named(["fail", "cancel"])
+        elif any($all[]; .bucket == "fail") then "failed: " + named(["fail", "cancel"])
+        elif any($all[]; .bucket == "cancel") then "waiting: " + named(["cancel"])
         elif $full != "" and (any($all[]; .name == $full and .bucket == "pass") | not) then "waiting: \($full) has not reported"
         else "green" end' 2>/dev/null <<<"$list") || line=
     [ -n "$line" ] || line='unreadable: GitHub did not list the checks'

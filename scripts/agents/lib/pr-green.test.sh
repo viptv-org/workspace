@@ -28,7 +28,8 @@ status=8
 says "a job is unfinished" app "waiting: b=pending" "a=fail" "b=pending"
 status=1
 says "a job failed" app "failed: a=fail, app checks=fail" "a=fail" "app checks=fail" "b=pass"
-says "a job was cancelled" app "failed: a=cancel" "a=cancel" "app checks=pass"
+says "a job was cancelled" app "waiting: iOS simulator app and tests=cancel" "iOS simulator app and tests=cancel" "app checks=pass"
+says "one job failed and another was cancelled" app "failed: a=fail, b=cancel" "a=fail" "b=cancel" "app checks=pass"
 status=0
 says "a matrix job that never expanded" app green 'build ${{ matrix.os }}=cancel' "app checks=pass"
 says "backend" backend green "backend checks=pass"
