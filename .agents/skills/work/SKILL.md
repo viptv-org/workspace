@@ -146,6 +146,15 @@ sooner:
   run, at most twice; otherwise a SHA with no result runs the suite locally.
   Replaced `app checks` and `iOS simulator` runs of `edge` are ended unless the
   gate waits for them. `GATE_DRY_RUN=1` prints the SHA and the CI verdict;
+- `app`, iOS without a macOS runner: when every other check of the commit is
+  green and its iOS run never started, the gate logs `iOS still pending`, puts
+  out the dev builds (TV emulator, Android and desktop feeds, web) and goes on
+  waiting; the tag and `main` move only once `app checks` is green. iOS red after
+  that is a `RED` line naming where the dev builds stay: `main` keeps its place
+  and the next gate covers the fix. `exit 5` with `gave up waiting for a macOS
+  runner` needs the failed jobs re-run, with the command it prints. No target gets
+  a commit twice or an older one over a newer one; `GATE_EARLY_DEV_BUILD=0` in the
+  gate's environment turns the early dev builds off;
 - `app`: `scripts/agents/app-batch-gate.sh` builds the release APK in its own
   worktree detached at the tested commit, then the published APK and web app
   from that worktree; a gradle run that fails on a Kotlin incremental
@@ -170,7 +179,7 @@ sooner:
   afterwards. `exit 6` (`DEV HELD`) means `main` is promoted but the dev
   instance was not updated: its `DRIFT` line names the gateway mismatch, so
   fix the gateway or backend before rerunning `dev-gateway.sh release`. Only
-  promoted green builds reach devices;
+  promoted green builds reach devices, except the early `app` dev builds above;
 - **red**: find the culprit PR from the compile error or failing test and
   send the gate's failure output (the failing test, its assertion and stack,
   or the compile error) back to that issue's agent: the same chat if it

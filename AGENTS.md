@@ -67,8 +67,10 @@ the labels. A bug found outside the current task becomes a new `bug` +
 `/work` (`.agents/skills/work/SKILL.md`) runs the queue, covering every
 maintainer's issues. In `app` and `backend`, PRs merge into `edge` once their
 GitHub Actions check is green; the batch gate tests `edge` and promotes green
-commits to `main`, so `main` always builds. Subagents read
-`docs/agents/work-brief.md`.
+commits to `main`, so `main` always builds. When only the iOS simulator run is
+left and GitHub has no macOS runner for it, the app gate puts out the dev builds
+(TV emulator, Android and desktop feeds, web) first; `main` and the `good/` tag
+still wait for iOS. Subagents read `docs/agents/work-brief.md`.
 
 ## Comments and docs
 

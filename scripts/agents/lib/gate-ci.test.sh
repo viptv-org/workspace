@@ -245,6 +245,57 @@ out=$(FGH_STUB=$s GATE_GH=$tmp/fgh bash -c '. "$1/gate-ci.sh"; gate_ci_end_repla
 case $out in *"ended replaced app checks run for ${c1:0:7}"*) ;; *) fail "end-replaced log: $out" ;; esac
 echo "  ended 11 12 19, kept 13 14 15 16 17 18"
 
+echo "a run that lacks a runner is told apart:"
+(
+    . "$here/fake-github.sh"
+    . "$here/gate-ci.sh"
+    export GATE_CI_WAIT=0 GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run"
+    n=0 bad=0
+    # expect <app checks> <ios> <run state> <verdict> <verdict once the commit was seen>
+    expect() {
+        local state first seen
+        n=$((n + 1))
+        fake_github "$tmp/github-$n"
+        fake_checks "$old" 40 "$1" "$2"
+        state=$(gate_ci_run_state owner/app "iOS simulator" "$old")
+        gate_ci owner/app "app checks" "$old" "$tmp/clone"; first=$GATE_CI
+        GATE_CI_SEEN=$old gate_ci owner/app "app checks" "$old" "$tmp/clone"; seen=$GATE_CI
+        echo "  $1 + $2: run $state, verdict $first, once seen $seen"
+        [ "$state $first $seen" = "$3 $4 $5" ] || { echo "FAIL: $1 + $2: expected $3 $4 $5" >&2; bad=1; }
+    }
+    expect ios-left  queued       waiting   waiting   pending
+    expect ios-left  behind       waiting   waiting   pending
+    expect ios-left  lost         waiting   waiting   pending
+    expect ios-left  requeued     waiting   waiting   pending
+    expect ios-left  running      running   pending   pending
+    expect ios-left  red          failed    pending   pending
+    expect ios-left  red-requeued running   pending   pending
+    expect ios-left  evicted      cancelled pending   pending
+    expect ios-left  stopped      cancelled pending   pending
+    expect ios-left  green        success   pending   pending
+    expect ios-left  none         none      pending   pending
+    expect job-left  queued       waiting   pending   pending
+    expect job-red   queued       waiting   pending   pending
+    expect gave-up   lost         waiting   waiting   starved
+    expect gave-up   queued       waiting   waiting   starved
+    expect gave-up   red          failed    failure   failure
+    expect gave-up   evicted      cancelled failure   failure
+    expect red       queued       waiting   failure   failure
+    expect cancelled queued       waiting   cancelled cancelled
+    expect green     green        success   success   success
+
+    fake_github "$tmp/github-unreadable"
+    fake_checks "$old" 40 ios-left lost
+    rm "$FAKE_GITHUB/notes-4101"
+    gate_ci owner/app "app checks" "$old" "$tmp/clone" 2>/dev/null
+    [ "$GATE_CI" = pending ] || { echo "FAIL: unreadable annotations gave $GATE_CI, expected pending" >&2; bad=1; }
+    fake_checks "$old" 40 ios-left queued
+    unset GATE_CI_SCARCE
+    gate_ci owner/app "app checks" "$old" "$tmp/clone"
+    [ "$GATE_CI" = pending ] || { echo "FAIL: without GATE_CI_SCARCE the verdict is $GATE_CI, expected pending" >&2; bad=1; }
+    exit $bad
+) || fail "runner states"
+
 echo "every gate asks CI first:"
 for gate in "$here"/../*-batch-gate.sh; do
     grep -q 'lib/gate-ci.sh' "$gate" || fail "$(basename "$gate") does not source lib/gate-ci.sh"
