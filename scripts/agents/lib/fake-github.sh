@@ -5,11 +5,13 @@
 #   fake_checks <sha> <id> <app checks> <ios>  # the commit's two workflow runs
 #
 # <app checks>: ios-left (only the job that waits for iOS is unfinished),
-#   job-left, job-red, gave-up (that waiting job failed), green, red, cancelled.
+#   job-left, job-red, gave-up (that waiting job failed), gave-up-red (another
+#   job failed too), green, red, cancelled.
 # <ios>: queued, behind (its concurrency group is taken), lost (GitHub gave up
 #   finding a runner), requeued (queued again after that), running, green, red,
-#   red-requeued, evicted (a newer commit's run replaced it), stopped (cancelled
-#   on its runner), none.
+#   red-requeued, evicted (a newer commit's run replaced it), withdrawn (cancelled
+#   while its job was queued), stopped (cancelled on its runner), overran (GitHub
+#   stopped it at its time limit), none.
 #
 # $FAKE_GITHUB/at-<n>, when executable, runs before the n-th lookup of a commit's
 # runs, so a test can change the answers while a gate waits.
@@ -64,6 +66,7 @@ fake_checks() {
         job-left) job='in_progress - 7' ;;
         job-red) job='completed failure 7' ;;
         gave-up) status=completed conclusion=failure wait='completed failure 7' summary='completed failure 7' ;;
+        gave-up-red) status=completed conclusion=failure job='completed failure 7' wait='completed failure 7' summary='completed failure 7' ;;
         red) status=completed conclusion=failure job='completed failure 7' wait='completed success 7' summary='completed failure 7' ;;
         green) status=completed conclusion=success wait='completed success 7' summary='completed success 7' ;;
         cancelled) status=completed conclusion=cancelled wait='completed cancelled 7' ;;
@@ -90,8 +93,12 @@ fake_checks() {
         red) status=completed conclusion=failure last='completed failure 7' ;;
         red-requeued) attempt=2 first='completed failure 7' ;;
         evicted) status=completed conclusion=cancelled last= ;;
-        stopped) status=completed conclusion=cancelled last='completed cancelled 7' ;;
+        withdrawn) status=completed conclusion=cancelled last='completed cancelled 0' ;;
+        stopped|overran) status=completed conclusion=cancelled last='completed cancelled 7' ;;
         none) echo "$run" | jq -s '{workflow_runs: .}' > "$FAKE_GITHUB/runs-$sha"; return ;;
+    esac
+    case $ios in stopped|withdrawn)
+        echo '[{"message":"The run was canceled by @someone."}]' > "$FAKE_GITHUB/notes-${ios_id}01" ;;
     esac
     case $ios in lost|requeued)
         echo '[{"message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]' > "$FAKE_GITHUB/notes-${ios_id}01" ;;

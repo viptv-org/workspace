@@ -154,8 +154,10 @@ sooner:
   out the dev builds (TV emulator, Android and desktop feeds, web) and goes on
   waiting; the tag and `main` move only once `app checks` is green. iOS red after
   that is a `RED` line naming where the dev builds stay: `main` keeps its place
-  and the next gate covers the fix. `exit 5` with `gave up waiting for a macOS
-  runner` needs the failed jobs re-run, with the command it prints. No target gets
+  and the next gate covers the fix. `exit 5` with `no verdict yet` means `app
+  checks` failed only for want of an iOS result (no runner, still running, or
+  cancelled): run the command it prints, then the gate. Any job that ran and
+  failed is `RED`. No target gets
   a commit twice or an older one over a newer one; `GATE_EARLY_DEV_BUILD=0` in the
   gate's environment turns the early dev builds off;
 - `app`: `scripts/agents/app-batch-gate.sh` builds the release APK in its own
