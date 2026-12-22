@@ -251,7 +251,7 @@ echo "a run that lacks a runner is told apart:"
     . "$here/gate-ci.sh"
     export GATE_CI_WAIT=0 GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run"
     n=0 bad=0
-    # expect <app checks> <ios> <run state> <verdict> <verdict once the commit was seen>
+    # expect <app checks> <ios> <run state> <verdict> <verdict once the commit was seen> [<re-queued run>]
     # Rows run eight at a time, each against its own fake GitHub.
     expect() {
         n=$((n + 1))
@@ -259,46 +259,53 @@ echo "a run that lacks a runner is told apart:"
         [ $((n % 8)) != 0 ] || wait
     }
     row() {
-        local state first seen
+        local state first seen reruns
         fake_github "$tmp/github-$1"; shift
         fake_checks "$old" 40 "$1" "$2"
         state=$(gate_ci_run_state owner/app "iOS simulator" "$old"); state=${state% *}
-        gate_ci owner/app "app checks" "$old" "$tmp/clone"; first=$GATE_CI
-        GATE_CI_SEEN=$old gate_ci owner/app "app checks" "$old" "$tmp/clone"; seen=$GATE_CI
-        echo "  $1 + $2: run $state, verdict $first, once seen $seen"
-        [ "$state $first $seen" = "$3 $4 $5" ] || echo "FAIL: $1 + $2: expected $3 $4 $5"
+        GATE_DRY_RUN=1 gate_ci owner/app "app checks" "$old" "$tmp/clone"; first=$GATE_CI
+        [ ! -e "$FAKE_GITHUB/reruns" ] || echo "FAIL: $1 + $2: a dry run re-queued a run"
+        GATE_CI_SEEN=$old gate_ci owner/app "app checks" "$old" "$tmp/clone" > /dev/null; seen=$GATE_CI
+        reruns=$(cat "$FAKE_GITHUB/reruns" 2>/dev/null | tr '\n' ' ')
+        echo "  $1 + $2: run $state, verdict $first, once seen $seen${reruns:+, re-queued $reruns}"
+        [ "$state $first $seen ${reruns% }" = "$3 $4 $5 ${6:-}" ] || echo "FAIL: $1 + $2: expected $3 $4 $5 ${6:-}"
     }
     expect ios-left  queued       waiting   waiting   pending
     expect ios-left  behind       waiting   waiting   pending
-    expect ios-left  lost         waiting   waiting   pending
+    expect ios-left  lost         lost      waiting   pending 41
     expect ios-left  requeued     waiting   waiting   pending
     expect ios-left  running      running   pending   pending
     expect ios-left  red          failed    pending   pending
     expect ios-left  red-requeued rerunning pending   pending
-    expect ios-left  evicted      evicted   pending   pending
+    expect ios-left  evicted      lost      waiting   pending 41
     expect ios-left  withdrawn    evicted   pending   pending
     expect ios-left  stopped      cancelled pending   pending
     expect ios-left  overran      failed    pending   pending
     expect ios-left  green        success   pending   pending
     expect ios-left  none         none      pending   pending
     expect job-left  queued       waiting   pending   pending
+    expect job-left  lost         lost      pending   pending
     expect job-red   queued       waiting   failure   failure
-    expect gave-up   lost         waiting   waiting   starved
-    expect gave-up   queued       waiting   waiting   starved
-    expect gave-up   behind       waiting   waiting   starved
-    expect gave-up   evicted      evicted   starved   starved
-    expect gave-up   withdrawn    evicted   starved   starved
-    expect gave-up   running      running   starved   starved
-    expect gave-up   stopped      cancelled starved   starved
-    expect gave-up   green        success   starved   starved
-    expect gave-up   none         none      starved   starved
-    expect gave-up   red          failed    failure   failure
-    expect gave-up   red-requeued rerunning failure   failure
-    expect gave-up   overran      failed    failure   failure
-    expect gave-up-red queued     waiting   failure   failure
-    expect gave-up-red running    running   failure   failure
-    expect gave-up-red evicted    evicted   failure   failure
+    expect job-red   lost         lost      failure   failure
+    expect no-ios    lost         lost      waiting   starved 41
+    expect no-ios    queued       waiting   waiting   starved
+    expect no-ios    behind       waiting   waiting   starved
+    expect no-ios    evicted      lost      waiting   starved 41
+    expect no-ios    withdrawn    evicted   starved   starved
+    expect no-ios    running      running   starved   starved
+    expect no-ios    stopped      cancelled starved   starved
+    expect no-ios    green        success   success   success
+    expect no-ios    none         none      starved   starved
+    expect no-ios    red          failed    failure   failure
+    expect no-ios    red-requeued rerunning failure   failure
+    expect no-ios    overran      failed    failure   failure
+    expect no-ios-red queued      waiting   failure   failure
+    expect no-ios-red running     running   failure   failure
+    expect no-ios-red lost        lost      failure   failure
+    expect no-ios-red evicted     lost      failure   failure
+    expect no-ios-red green       success   failure   failure
     expect red       queued       waiting   failure   failure
+    expect red       green        success   failure   failure
     expect cancelled queued       waiting   cancelled cancelled
     expect green     green        success   success   success
 
@@ -323,7 +330,9 @@ echo "a run that lacks a runner is told apart:"
     side_by_side ios-left queued  ios-left behind  waiting waiting
     side_by_side ios-left running ios-left behind  pending waiting
     side_by_side ios-left lost    job-left behind  waiting pending
-    side_by_side ios-left evicted ios-left queued  pending waiting
+    side_by_side ios-left evicted ios-left queued  waiting waiting
+    side_by_side no-ios   running no-ios   behind  starved waiting
+    side_by_side no-ios   green   job-left behind  success pending
     side_by_side ios-left running red      behind  pending failure
     side_by_side red      queued  ios-left lost    failure waiting
     side_by_side green    green   job-left behind  success pending
@@ -335,7 +344,7 @@ echo "a run that lacks a runner is told apart:"
     gate_ci owner/app "app checks" "$old" "$tmp/clone" 2>/dev/null
     [ "$GATE_CI" = pending ] || { echo "FAIL: unreadable annotations gave $GATE_CI, expected pending" >&2; bad=1; }
     for missing in jobs-40 jobs-41 notes-4101; do
-        fake_checks "$old" 40 gave-up stopped
+        fake_checks "$old" 40 no-ios stopped
         rm "$FAKE_GITHUB/$missing"
         gate_ci owner/app "app checks" "$old" "$tmp/clone" 2>/dev/null
         [ "$GATE_CI" = pending ] || { echo "FAIL: a failed run without a readable $missing gave $GATE_CI, expected pending" >&2; bad=1; }
@@ -343,7 +352,25 @@ echo "a run that lacks a runner is told apart:"
     fake_checks "$old" 40 ios-left queued
     GATE_CI_SEEN=all gate_ci owner/app "app checks" "$old" "$tmp/clone"
     [ "$GATE_CI" = pending ] || { echo "FAIL: with GATE_CI_SEEN=all the verdict is $GATE_CI, expected pending" >&2; bad=1; }
+
+    # waits <ios while it waits> <ios in the end> <verdict>: app checks lack only the iOS result.
+    waits() {
+        fake_github "$tmp/github-waits"
+        fake_checks "$old" 40 no-ios "$1"
+        printf '#!/usr/bin/env bash\n. %q\nfake_checks %q 40 no-ios %q\n' "$here/fake-github.sh" "$old" "$2" > "$FAKE_GITHUB/at-5"
+        chmod +x "$FAKE_GITHUB/at-5"
+        GATE_CI_WAIT=30 GATE_CI_POLL=0 GATE_CI_SEEN=$old gate_ci owner/app "app checks" "$old" "$tmp/clone" > /dev/null
+        echo "  iOS $1, then $2: $GATE_CI after $(cat "$FAKE_GITHUB/lookups") lookups"
+        [ "$GATE_CI" = "$3" ] || { echo "FAIL: iOS $1, then $2: $GATE_CI, expected $3" >&2; bad=1; }
+    }
+    waits queued green success
+    waits running green success
+    waits lost green success
+    waits running red failure
+    waits queued stopped starved
+
     unset GATE_CI_SCARCE
+    fake_checks "$old" 40 ios-left queued
     gate_ci owner/app "app checks" "$old" "$tmp/clone"
     [ "$GATE_CI" = pending ] || { echo "FAIL: without GATE_CI_SCARCE the verdict is $GATE_CI, expected pending" >&2; bad=1; }
     exit $bad

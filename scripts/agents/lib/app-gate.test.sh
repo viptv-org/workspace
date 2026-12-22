@@ -127,7 +127,7 @@ case $1 in
     grep -v '^apk' "$PUT_OUT" > "$PUT_OUT.x"; mv "$PUT_OUT.x" "$PUT_OUT"
     went_out "$c1" "$c1" tv android-feed desktop-feed web
 
-    for ios in queued behind lost requeued; do
+    for ios in queued behind lost requeued evicted; do
         scene "iOS without a runner ($ios), later green: dev builds first, main after iOS, nothing twice"
         fake_checks "$c1" 10 ios-left "$ios"
         at 4 fake_checks "$c1" 10 ios-left running
@@ -138,13 +138,13 @@ case $1 in
     done
     ;;
 2)
-    for ios in running red red-requeued evicted stopped none; do
+    for ios in running red red-requeued withdrawn stopped none; do
         scene "iOS $ios: nothing goes out"
         fake_checks "$c1" 10 ios-left "$ios"
         GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; tagged 0; went_out "$c1" "$c0"
     done
 
-    for app in job-left:5 job-red:1 gave-up-red:1 red:1; do
+    for app in job-left:5 job-red:1 no-ios-red:1 red:1; do
         scene "another check not green (${app%:*}): nothing goes out"
         fake_checks "$c1" 10 "${app%:*}" queued
         GATE_CI_WAIT=0 gate; exits "${app#*:}"; main_at "$c0"; tagged 0; went_out "$c1" "$c0"
@@ -193,40 +193,52 @@ case $1 in
     scene "GATE_EARLY_DEV_BUILD=0 waits for iOS before anything goes out"
     fake_checks "$c1" 10 ios-left queued
     GATE_EARLY_DEV_BUILD=0 GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; went_out "$c1" "$c0"
-    fake_checks "$c1" 10 gave-up lost
-    GATE_EARLY_DEV_BUILD=0 gate; exits 5; main_at "$c0"; went_out "$c1" "$c0"
-    says 'no verdict yet, app checks gave up waiting for a macOS runner'
+    fake_checks "$c1" 10 no-ios lost
+    GATE_EARLY_DEV_BUILD=0 GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; went_out "$c1" "$c0"
+    says 'no verdict yet, iOS still waits for a macOS runner'
 
-    scene "app checks gave up on the runner: dev builds out, not RED, main stays"
-    fake_checks "$c1" 10 gave-up lost
-    GATE_CI_WAIT=30 gate; exits 5; main_at "$c0"; tagged 0; went_out "$c1" "$c0" $all
-    says 'gh run rerun 10 -R viptv-org/app --failed'
+    scene "no runner until the time is up: dev builds out, not RED, main stays"
+    fake_checks "$c1" 10 no-ios lost
+    GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; tagged 0; went_out "$c1" "$c0" $all
+    says 'no verdict yet, iOS still waits for a macOS runner .*main untouched: rerun the gate later'
     grep -q '^RED' "$tmp/out" && fail "a commit without a runner was called RED"
 
-    app_rerun='main untouched: gh run rerun 10 -R viptv-org/app --failed, then rerun the gate'
-    ios_rerun='main untouched: gh run rerun 11 -R viptv-org/app, then gh run rerun 10 -R viptv-org/app --failed, then rerun the gate'
+    ios_rerun='main untouched: gh run rerun 11 -R viptv-org/app, then rerun the gate'
     while IFS='|' read -r ios text; do
-        scene "app checks gave up, iOS $ios: no verdict, nothing goes out"
-        fake_checks "$c1" 10 gave-up "$ios"
+        scene "app checks lack the iOS result, iOS $ios: no verdict, nothing goes out"
+        fake_checks "$c1" 10 no-ios "$ios"
         GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; tagged 0; went_out "$c1" "$c0"; says "$text"
         grep -qE '^(RED|GREEN)' "$tmp/out" && fail "a commit without an iOS result got a verdict"
     done <<SCENES
-evicted|iOS was cancelled before it got a macOS runner .*$app_rerun
-withdrawn|iOS was cancelled before it got a macOS runner .*$app_rerun
-running|iOS is still running on a Mac .*$app_rerun
-stopped|it was cancelled after it had started on a Mac .*$ios_rerun
-green|gave up before iOS passed .*$app_rerun
-none|found no iOS run for this commit .*a newer edge commit gets its own
+withdrawn|no verdict yet, iOS was cancelled before it got a macOS runner .*$ios_rerun
+running|no verdict yet, iOS is still running on a Mac .*main untouched: rerun the gate once it finishes
+stopped|no verdict yet, iOS was cancelled after it had started on a Mac .*$ios_rerun
+none|no verdict yet, this commit has no iOS run .*a newer edge commit gets its own
 SCENES
 
+    scene "app checks lack the iOS result and iOS runs, later green: promotes, then the dev builds"
+    fake_checks "$c1" 10 no-ios running
+    at 5 fake_checks "$c1" 10 no-ios green
+    GATE_CI_WAIT=30 gate; exits 0; main_at "$c1"; tagged 1
+    says 'app checks green on CI .*, iOS passed in run 11'
+    grep -v '^apk' "$PUT_OUT" > "$PUT_OUT.x"; mv "$PUT_OUT.x" "$PUT_OUT"
+    went_out "$c1" "$c1" tv android-feed desktop-feed web
+
+    scene "the same without a runner: dev builds first, the run is re-queued, main after iOS"
+    fake_checks "$c1" 10 no-ios lost
+    at 4 fake_checks "$c1" 10 no-ios running
+    at 7 fake_checks "$c1" 10 no-ios green
+    GATE_CI_WAIT=30 gate; exits 0; main_at "$c1"; tagged 1; went_out "$c1" "$c0" $all
+    says 're-queued iOS simulator run 11'
+
     for ios in red red-requeued overran; do
-        scene "app checks gave up, iOS $ios: RED"
-        fake_checks "$c1" 10 gave-up "$ios"
+        scene "app checks lack the iOS result, iOS $ios: RED"
+        fake_checks "$c1" 10 no-ios "$ios"
         GATE_CI_WAIT=0 gate; exits 1; main_at "$c0"; tagged 0; went_out "$c1" "$c0"; says "^RED ${c1:0:7}: app checks failed on CI"
     done
 
     scene "app checks failed but GitHub does not list its jobs: not RED"
-    fake_checks "$c1" 10 gave-up running
+    fake_checks "$c1" 10 no-ios running
     rm "$FAKE_GITHUB/jobs-10"
     GATE_CI_WAIT=0 gate; exits 5; went_out "$c1" "$c0"; says 'app checks unknown, GitHub did not answer'
 

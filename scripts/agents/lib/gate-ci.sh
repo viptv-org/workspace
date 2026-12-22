@@ -24,15 +24,17 @@
 #
 # A gate whose workflow waits for a scarce runner sets GATE_CI_SCARCE to the
 # workflow that needs that runner and GATE_CI_SCARCE_JOB to the job of <workflow>
-# that waits for it. GATE_CI is then failure as soon as any other job of
-# <workflow> failed, and can also become:
+# that fails or waits until that one has passed. GATE_CI is then failure as soon as
+# any other job of <workflow> failed, success once all of them and the scarce run
+# are green, and can also become:
 #   waiting  every other job of <workflow> is green and the scarce run never got
 #            a runner; not reported for the commit in GATE_CI_SEEN (or any, with
 #            GATE_CI_SEEN=all), which is waited for like any other
-#   starved  <workflow> failed, but only for want of the scarce run's result: it
-#            has none yet, or it passed since. Re-running can turn it green
-# GATE_CI_SCARCE_STATE and GATE_CI_SCARCE_RUN then hold what gate_ci_scarce_left
-# found, for the gate's message.
+#   starved  <workflow> failed, but only for want of the scarce run's result. A
+#            queued or running scarce run is waited for first
+# A scarce run that lost its place in the queue is re-queued, except in a dry run
+# (GATE_DRY_RUN). GATE_CI_SCARCE_STATE and GATE_CI_SCARCE_RUN then hold what
+# gate_ci_scarce_left found, for the gate's message.
 
 gate_ci_poll() {
     local slug=$1 workflow=$2 sha=$3 runs
@@ -59,8 +61,9 @@ gate_ci_poll() {
 # commit is doing, and its id. GitHub concludes a run that never got a runner as a
 # failure, so the state comes from its jobs:
 #   success    none    unreadable
-#   waiting    no runner yet, or GitHub gave up looking for one
-#   evicted    cancelled before it got a runner
+#   waiting    no runner yet
+#   lost       GitHub gave up looking for one, or a newer commit's run took its place
+#   evicted    somebody cancelled it before it got a runner
 #   running    on a runner
 #   cancelled  somebody or a newer run cancelled it on its runner
 #   rerunning  an attempt failed and another one is unfinished
@@ -87,13 +90,17 @@ gate_ci_run_state() {
     [ "$failed" = 0 ] || { echo "failed $id"; return; }
     for job in $idle; do
         notes=$(${GATE_GH:-gh} api "repos/$slug/check-runs/$job/annotations" --jq '.[].message') || { echo "unreadable $id"; return; }
-        case $notes in *"was not acquired by Runner"*) echo "waiting $id"; return ;; esac
+        case $notes in *"was not acquired by Runner"*|*"higher priority waiting request"*) echo "lost $id"; return ;; esac
     done
     for job in $stopped; do
         notes=$(${GATE_GH:-gh} api "repos/$slug/check-runs/$job/annotations" --jq '.[].message') || { echo "unreadable $id"; return; }
         case $notes in *"The run was canceled"*|*"higher priority waiting request"*) echo "cancelled $id"; return ;; esac
     done
-    if [ "$conclusion$ran" = cancelled0 ]; then echo "evicted $id"; else echo "failed $id"; fi
+    case $conclusion$ran$idle in
+        cancelled0) echo "lost $id" ;;
+        cancelled0*) echo "evicted $id" ;;
+        *) echo "failed $id" ;;
+    esac
 }
 
 # gate_ci_scarce_left <slug> <workflow> <sha> <run id>: gate_ci_run_state of the
@@ -108,19 +115,30 @@ gate_ci_scarce_left() {
     gate_ci_run_state "$slug" "$GATE_CI_SCARCE" "$sha"
 }
 
+gate_ci_requeue() {
+    [ -z "${GATE_DRY_RUN:-}" ] || return 0
+    ${GATE_GH:-gh} api "repos/$1/actions/runs/$2/rerun" -X POST >/dev/null 2>&1 || return 0
+    echo "gate: re-queued $GATE_CI_SCARCE run $2, it never got a runner"
+}
+
 gate_ci_weigh_scarce() {
     local seen=
     GATE_CI_SCARCE_STATE= GATE_CI_SCARCE_RUN=
     [ -n "${GATE_CI_SCARCE:-}" ] && [ -n "${GATE_CI_SCARCE_JOB:-}" ] || return 0
     case ${GATE_CI_SEEN:-} in "$3"|all) seen=1 ;; esac
     read -r GATE_CI_SCARCE_STATE GATE_CI_SCARCE_RUN <<< "$(gate_ci_scarce_left "$1" "$2" "$3" "${GATE_CI_URL##*/}")"
+    if [ "$GATE_CI_SCARCE_STATE" = lost ]; then
+        gate_ci_requeue "$1" "$GATE_CI_SCARCE_RUN"
+        GATE_CI_SCARCE_STATE=waiting
+    fi
     case $GATE_CI:$GATE_CI_SCARCE_STATE in
         *:waiting)
             if [ -z "$seen" ]; then GATE_CI=waiting
             elif [ "$GATE_CI" = failure ]; then GATE_CI=starved; fi ;;
         pending:broken) GATE_CI=failure ;;
         failure:unreadable) GATE_CI=pending ;;
-        failure:evicted|failure:running|failure:cancelled|failure:success|failure:none) GATE_CI=starved ;;
+        failure:success) GATE_CI=success ;;
+        failure:evicted|failure:running|failure:cancelled|failure:none) GATE_CI=starved ;;
     esac
 }
 
@@ -130,13 +148,14 @@ gate_ci() {
     deadline=$(( $(date +%s) + ${GATE_CI_WAIT:-3600} ))
     while :; do
         result=$(gate_ci_poll "$slug" "$workflow" "$sha")
+        GATE_CI_SCARCE_STATE= GATE_CI_SCARCE_RUN=
         GATE_CI=${result%% *}
         GATE_CI_URL=${result#* }
         if [ "$GATE_CI" = none ] && [ $(( $(date +%s) - committed )) -lt "${GATE_CI_APPEAR:-600}" ]; then
             GATE_CI=pending
         fi
         case $GATE_CI in pending|failure) gate_ci_weigh_scarce "$slug" "$workflow" "$sha" ;; esac
-        [ "$GATE_CI" = pending ] || break
+        case $GATE_CI:$GATE_CI_SCARCE_STATE in pending:*|starved:waiting|starved:running) ;; *) break ;; esac
         [ "$(date +%s)" -lt "$deadline" ] || break
         sleep "${GATE_CI_POLL:-60}"
     done

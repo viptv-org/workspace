@@ -5,14 +5,15 @@
 #   fake_checks <sha> <id> <app checks> <ios>  # the commit's two workflow runs
 #
 # <app checks>: ios-left (only the job that waits for iOS is unfinished),
-#   job-left, job-red, gave-up (that waiting job failed), gave-up-red (another
-#   job failed too), green, red, cancelled.
+#   job-left, job-red, no-ios (that job failed for want of a result), no-ios-red
+#   (another job failed too), green, red, cancelled.
 # <ios>: queued, behind (its concurrency group is taken), lost (GitHub gave up
 #   finding a runner), requeued (queued again after that), running, green, red,
 #   red-requeued, evicted (a newer commit's run replaced it), withdrawn (cancelled
 #   while its job was queued), stopped (cancelled on its runner), overran (GitHub
 #   stopped it at its time limit), none.
 #
+# $FAKE_GITHUB/reruns lists the runs that were re-queued.
 # $FAKE_GITHUB/at-<n>, when executable, runs before the n-th lookup of a commit's
 # runs, so a test can change the answers while a gate waits.
 
@@ -36,6 +37,7 @@ actions/runs/*/jobs\?filter=latest*)
     id=${url#actions/runs/}; id=${id%%/*}
     jq '(.jobs | map(.run_attempt) | max) as $last | .jobs |= map(select(.run_attempt == $last)) | .total_count = (.jobs | length)' \
         "$FAKE_GITHUB/jobs-$id" > "$FAKE_GITHUB/latest-$id" && answer "$FAKE_GITHUB/latest-$id" "$4" ;;
+actions/runs/*/rerun) id=${url#actions/runs/}; echo "${id%%/*}" >> "$FAKE_GITHUB/reruns" ;;
 check-runs/*/annotations) id=${url#check-runs/}; answer "$FAKE_GITHUB/notes-${id%%/*}" "$4" ;;
 *) echo "fake gh: unsupported call: $*" >&2; exit 1 ;;
 esac
@@ -65,8 +67,8 @@ fake_checks() {
         ios-left) ;;
         job-left) job='in_progress - 7' ;;
         job-red) job='completed failure 7' ;;
-        gave-up) status=completed conclusion=failure wait='completed failure 7' summary='completed failure 7' ;;
-        gave-up-red) status=completed conclusion=failure job='completed failure 7' wait='completed failure 7' summary='completed failure 7' ;;
+        no-ios) status=completed conclusion=failure wait='completed failure 7' summary='completed failure 7' ;;
+        no-ios-red) status=completed conclusion=failure job='completed failure 7' wait='completed failure 7' summary='completed failure 7' ;;
         red) status=completed conclusion=failure job='completed failure 7' wait='completed success 7' summary='completed failure 7' ;;
         green) status=completed conclusion=success wait='completed success 7' summary='completed success 7' ;;
         cancelled) status=completed conclusion=cancelled wait='completed cancelled 7' ;;
