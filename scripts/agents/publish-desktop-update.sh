@@ -15,7 +15,7 @@ set -euo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
 app=$(cd -- "${1:?usage: publish-desktop-update.sh <app checkout>}" && pwd)
-config=${K8S_DEV_CONFIG:-$WS_ROOT/.kmp-dev/config.env}
+config=${K8S_DEV_CONFIG:-$ORG_ROOT/.kmp-dev/config.env}
 # shellcheck source=/dev/null
 . "$config"
 export K8S_DEV_CONFIG=$config
