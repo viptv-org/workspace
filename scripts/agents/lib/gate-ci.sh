@@ -16,6 +16,8 @@
 # run, like no run, is the gate's cue to run the suite itself. Unfinished runs
 # of the branch for the named workflows that a newer commit replaced are
 # force-cancelled, but never the run for the commit being waited for.
+# gate_ci_target <choosing|sha> is called around every move, for a gate that
+# notes its commit (lib/gate-run.sh).
 # Pull-request runs never count:
 # they test a merge commit, not the SHA. GATE_GH replaces the gh command; the
 # test is lib/gate-ci.test.sh.
@@ -137,7 +139,7 @@ gate_ci_end_replaced() {
         --jq ".workflow_runs[] | select(.status != \"completed\" and .event == \"push\" and .head_branch == \"$branchjq\") | \"\(.id)\t\(.head_sha)\t\(.name)\t\(.html_url)\"") || return 0
     while IFS=$'\t' read -r id sha name url; do
         [ -n "$id" ] || continue
-        [ "$sha" != "$tested" ] || continue
+        [ "$sha" != "$tested" ] && [ "$sha" != "${GATE_CI_KEEP:-}" ] || continue
         wanted=
         for w in "$@"; do
             [ "$name" = "$w" ] && wanted=1 && break
@@ -148,6 +150,18 @@ gate_ci_end_replaced() {
         echo "gate $branch: ended replaced $name run for ${sha:0:7} ($url)"
     done <<< "$runs"
 }
+
+# gate_ci_end_older <owner/repo> <branch> <merged sha> <clone> <workflow>...: after
+# a merge, ends the runs of the commits before it, except the one the repo's gate
+# tests. Ends nothing while that commit isn't known.
+gate_ci_end_older() {
+    local noted
+    noted=$(gate_noted "${1#*/}")
+    case $noted in ''|choosing) return 0 ;; esac
+    GATE_CI_KEEP=$noted gate_ci_end_replaced "$@"
+}
+
+gate_ci_target() { :; }
 
 gate_ci_checkout() {
     git -C "$1" checkout -q --detach "$3"
@@ -163,11 +177,13 @@ gate_ci_follow() {
         gate_ci "$slug" "$workflow" "$sha" "$clone"
         [ "$GATE_CI" = cancelled ] || break
         [ "$moves" -lt "$limit" ] || break
-        newer=$(gate_ci_newer "$clone" "$branch" "$sha") || break
+        gate_ci_target choosing
+        newer=$(gate_ci_newer "$clone" "$branch" "$sha") || { gate_ci_target "$sha"; break; }
         old=$sha
         gate_ci_checkout "$clone" "$old" "$newer" || return 2
         echo "gate $branch: $workflow run for ${old:0:7} was cancelled on CI; moved to ${newer:0:7}"
         sha=$newer
+        gate_ci_target "$sha"
         moves=$((moves + 1))
         gate_ci_end_replaced "$slug" "$branch" "$sha" "$clone" "$workflow" "$@"
     done
