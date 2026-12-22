@@ -3,12 +3,14 @@
 # this gates edge's head commit in its own worktree, detached at that commit
 # (the main clone is never checked out). The suite is GitHub Actions' "app
 # checks" run on that exact SHA: green -> build the release APK there; red ->
-# RED; still running -> wait (lib/gate-ci.sh); no result -> run desktopTest and
-# the web compile here first. A green APK build -> tag good/<date>-<n>, promote
-# edge to main (fast-forward, closing the promoted PRs' issues), then the
-# private post-merge steps (TV emulator install, Android update feed, web app, via
-# the ignored .kmp-dev tooling) and the Linux desktop update feed
-# (publish-desktop-update.sh). Red -> main is untouched.
+# RED; still running -> wait (lib/gate-ci.sh); cancelled with a newer edge
+# commit -> move to it and wait for its run (up to GATE_CI_MOVES, default 2);
+# no result -> run desktopTest and the web compile here first. Replaced edge
+# runs of app checks and iOS simulator are ended. A green APK build -> tag
+# good/<date>-<n>, promote edge to main (fast-forward, closing the promoted
+# PRs' issues), then the private post-merge steps (TV emulator install, Android
+# update feed, web app, via the ignored .kmp-dev tooling) and the Linux desktop
+# update feed (publish-desktop-update.sh). Red -> main is untouched.
 # Logs go to a per-run directory, printed as "logs <dir>"; a second app gate
 # refuses while one runs. GATE_DRY_RUN=1 prepares the worktree, prints the SHA
 # and the CI verdict without waiting, and stops.
@@ -18,6 +20,9 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/gate-run.sh"
 . "$here/lib/kotlin-cache.sh"
 . "$here/lib/gate-ci.sh"
+gate_ci_checkout() {
+    git -C "$1" checkout -q --detach "$3" && git -C "$1" submodule update -q --init native/core
+}
 app=$ORG_ROOT/app
 branch=${GATE_BRANCH:-edge}
 wt=/tmp/viptv-wt/gate-app/app
@@ -35,7 +40,9 @@ if [ -n "${GATE_DRY_RUN:-}" ]; then
     echo "dry run: would gate and build $branch $sha in $wt (CI app checks: $GATE_CI $GATE_CI_URL; APK viptv-kmp-${sha:0:12}.apk, web REVISION $sha)"
     exit 0
 fi
-gate_ci viptv-org/app "app checks" "$sha" "$wt"
+gate_ci_follow viptv-org/app "$branch" "$sha" "$wt" "app checks" "iOS simulator" || exit 2
+sha=$GATE_CI_SHA
+rev=${sha:0:7}
 case $GATE_CI in
     failure) echo "RED $rev: app checks failed on CI ($GATE_CI_URL)"; exit 1 ;;
     pending) echo "gate $branch $rev: app checks still running on CI ($GATE_CI_URL); main untouched, rerun the gate once it finishes"; exit 5 ;;

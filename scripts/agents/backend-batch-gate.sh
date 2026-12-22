@@ -2,9 +2,11 @@
 # Batch gate for viptv-org/backend (/work step 5). PRs merge unbuilt into edge;
 # this gates edge's head commit in its own worktree (the main clone stays on
 # main for the dev instance). The checks are GitHub Actions' "backend checks"
-# run on that exact SHA: red -> RED; still running -> wait (lib/gate-ci.sh); no
-# result -> run them here. Green -> promote edge to main (fast-forward, closing
-# the promoted PRs' issues). Red -> main is untouched.
+# run on that exact SHA: red -> RED; still running -> wait (lib/gate-ci.sh);
+# cancelled with a newer edge commit -> move to it and wait for its run (up to
+# GATE_CI_MOVES, default 2); no result -> run them here. Green -> promote edge
+# to main (fast-forward, closing the promoted PRs' issues). Red -> main is
+# untouched.
 # Logs go to a per-run directory, printed as "logs <dir>"; a second backend gate
 # refuses while one runs. After a promotion, dev-gateway.sh release brings the
 # dev gateway to playback-gateway main, checks it against the promoted backend
@@ -33,7 +35,9 @@ if [ -n "${GATE_DRY_RUN:-}" ]; then
     "$WS_ROOT/scripts/agents/dev-gateway.sh" release "$wt"
     exit 0
 fi
-gate_ci viptv-org/backend "backend checks" "$sha" "$wt"
+gate_ci_follow viptv-org/backend "$branch" "$sha" "$wt" "backend checks" || exit 2
+sha=$GATE_CI_SHA
+rev=${sha:0:7}
 case $GATE_CI in
     failure) echo "RED $rev: backend checks failed on CI ($GATE_CI_URL)"; exit 1 ;;
     pending) echo "gate backend $branch $rev: backend checks still running on CI ($GATE_CI_URL); main untouched, rerun the gate once it finishes"; exit 5 ;;
