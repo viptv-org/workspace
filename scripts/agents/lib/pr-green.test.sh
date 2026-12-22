@@ -1,11 +1,31 @@
 #!/usr/bin/env bash
-# Runs pr_green against a fake gh: only a listed, passed full check is green.
+# Runs pr_green against a fake gh: only a listed, passed full check on a head
+# commit with no unfinished workflow run is green.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/pr-green.sh"
 failures=0
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+calls=$tmp/calls
 
-gh() { [ -z "$note" ] || echo "$note" >&2; [ -z "$answer" ] || echo "$answer"; return "$status"; }
+gh() {
+    printf '%s\n' "$*" >> "$calls"
+    case "$*" in
+    "pr checks "*)
+        [ -z "$note" ] || echo "$note" >&2
+        [ -z "$answer" ] || echo "$answer"
+        return "$status" ;;
+    "pr view "*)
+        [ "$sha_status" = 0 ] || return "$sha_status"
+        echo "$head" ;;
+    "run list "*)
+        [ -z "$run_note" ] || echo "$run_note" >&2
+        [ "$run_status" = 0 ] && echo "$run_list"
+        return "$run_status" ;;
+    *) echo "fake gh: unsupported call: $*" >&2; return 1 ;;
+    esac
+}
 
 # says <what> <repo> <expected line> <name=bucket>...
 says() {
@@ -13,21 +33,25 @@ says() {
     if [ "${1:-}" != unlisted ]; then
         answer=$(for c in "$@"; do jq -nc --arg c "$c" '$c | split("=") | {name: .[0], bucket: .[1]}'; done | jq -sc .)
     fi
+    : > "$calls"
     got=$(pr_green "$repo" 1); code=$?
     [ "$want" != green ] || expected=0
     echo "  $what: $got"
     [ "$got" = "$want" ] && [ "$code" = "$expected" ] || { echo "FAIL: $what: '$got' ($code), expected '$want' ($expected)" >&2; failures=$((failures + 1)); }
 }
 
-answer='' note='' status=0
+answer='' note='' status=0 head=head sha_status=0 run_list='[]' run_status=0 run_note=''
 says "green" app green "app checks=pass" "iOS simulator app and tests=skipping"
+grep -q '^run list .*--commit head ' "$calls" || { echo "FAIL: did not read the head commit's workflow runs" >&2; failures=$((failures + 1)); }
 says "only the simulator jobs are listed" app "waiting: app checks has not reported" "end replaced simulator runs=pass" "iOS simulator app and tests=skipping"
 says "the full check was skipped" app "waiting: app checks has not reported" "app checks=skipping" "x=pass"
 says "nothing is listed" app "waiting: app checks has not reported"
 status=8
 says "a job is unfinished" app "waiting: b=pending" "a=fail" "b=pending"
+! grep -q '^run list' "$calls" || { echo "FAIL: read workflow runs while the checks were not green" >&2; failures=$((failures + 1)); }
 status=1
 says "a job failed" app "failed: a=fail, app checks=fail" "a=fail" "app checks=fail" "b=pass"
+! grep -q '^run list' "$calls" || { echo "FAIL: read workflow runs while the checks were not green" >&2; failures=$((failures + 1)); }
 says "a job was cancelled" app "waiting: iOS simulator app and tests=cancel" "iOS simulator app and tests=cancel" "app checks=pass"
 says "one job failed and another was cancelled" app "failed: a=fail, b=cancel" "a=fail" "b=cancel" "app checks=pass"
 status=0
@@ -45,6 +69,22 @@ says "no checks where some are required" app "unreadable: GitHub did not list th
 note='net/http: TLS handshake timeout'
 says "GitHub is unreachable" app "unreadable: GitHub did not list the checks" unlisted
 says "GitHub is unreachable for a repo without checks" design "unreadable: GitHub did not list the checks" unlisted
+
+note='' status=0 answer=''
+run_list='[{"workflowName":"app checks","status":"completed"},{"workflowName":"iOS simulator","status":"queued"}]'
+says "a job missing while its run is queued" app "waiting: iOS simulator=queued" "app checks=pass"
+run_list='[{"workflowName":"app checks","status":"in_progress"},{"workflowName":"iOS simulator","status":"queued"}]'
+says "two unfinished runs" app "waiting: app checks=in_progress, iOS simulator=queued" "app checks=pass" "iOS simulator app and tests=skipping"
+run_list='[{"workflowName":"skipped docs","status":"completed","conclusion":"skipped"},{"workflowName":"app checks","status":"completed"}]'
+says "a skipped run" app green "app checks=pass" "iOS simulator app and tests=skipping"
+run_list='[]'
+says "a repo with no workflows" design green "links=pass"
+run_status=1 run_note='HTTP 502'
+says "the workflow runs are unreadable" app "unreadable: GitHub did not list the workflow runs" "app checks=pass"
+run_status=0 run_note=''
+sha_status=1
+says "the head commit is unreadable" app "unreadable: GitHub did not list the workflow runs" "app checks=pass"
+sha_status=0
 
 [ "$failures" = 0 ] || { echo "$failures failure(s)" >&2; exit 1; }
 echo PASS
