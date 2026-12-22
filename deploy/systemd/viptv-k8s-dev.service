@@ -1,0 +1,6 @@
+[Unit]
+Description=Repair missing VIPTV dev images and report an unhealthy dev instance
+
+[Service]
+Type=oneshot
+ExecStart=%h/code/viptv-org/scripts/agents/k8s-dev.sh ensure-images

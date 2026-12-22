@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Checks k8s-dev.sh against a fake kubectl, sudo, docker and cloudflared: the
-# tracked manifests carry no hostnames or tunnel ids; rendering fills every
-# placeholder; every workload is pinned to the amd64 node, uses local images and
-# has startup, readiness and liveness probes; apply builds the Secrets from the
-# private env files without putting a value on a command line, and leaves the
-# Ingresses alone until expose; put stays inside the volume; rollback removes the
-# Ingresses before it points DNS back at the named tunnel and never deletes it.
+# Checks k8s-dev.sh against a fake kubectl, ctr, podman, sudo, docker and
+# cloudflared: the tracked manifests carry no hostnames or tunnel ids; rendering
+# fills every placeholder; every workload is pinned to the amd64 node, uses local
+# images and has startup, readiness and liveness probes; apply builds the Secrets
+# from the private env files without putting a value on a command line, leaves
+# the Ingresses alone until expose and removes Failed or Evicted pods; put stays
+# inside the volume; rollback removes the Ingresses before it points DNS back at
+# the named tunnel and never deletes it; deploy pins imported images and still
+# prunes old ones; ensure-images restores missing images from the builder or the
+# recorded commit, reports unready deployments and disk near the kubelet limit,
+# and stays silent when all is well.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 script=$here/../k8s-dev.sh
@@ -14,6 +18,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failures=0
 fail() { echo "FAIL: $*" >&2; failures=$((failures + 1)); }
+git() { command git -c user.name=t -c user.email=t@example.invalid -c init.defaultBranch=main "$@"; }
 
 state=$tmp/state gateway_state=$tmp/gateway
 mkdir -p "$state/k8s" "$gateway_state" "$tmp/bin" "$tmp/org/.kmp-dev"
@@ -56,7 +61,21 @@ case "$args" in
         echo "kind: Secret" ;;
     *" apply -f - "*) n=$(ls "$FAKE_DIR" | grep -c '^applied-'); cat > "$FAKE_DIR/applied-$((n + 1))" ;;
     *" get ingress backend "*) [ -n "${FAKE_EXPOSED:-}" ] && echo ingress.networking.k8s.io/backend ;;
+    *" get deploy backend "*nodeSelector*) echo threaderipper-server-nvme ;;
+    *" get nodes "*) echo threaderipper-server-nvme ;;
+    *" get --raw "*proxy/configz*) [ -f "$FAKE_DIR/configz.json" ] && cat "$FAKE_DIR/configz.json" || exit 1 ;;
+    *" get deploy backend "*"spec.replicas"*) echo "${FAKE_BACKEND_REPLICAS:-1}" ;;
+    *" get deploy gateway "*"spec.replicas"*) echo "${FAKE_GATEWAY_REPLICAS:-1}" ;;
+    *" get deploy backend "*"readyReplicas"*) echo "${FAKE_BACKEND_READY:-${FAKE_READY:-1}}" ;;
+    *" get deploy gateway "*"readyReplicas"*) echo "${FAKE_GATEWAY_READY:-${FAKE_READY:-1}}" ;;
     *" get deploy "*"readyReplicas"*) echo "${FAKE_READY:-1}" ;;
+    *" get pods -o jsonpath="*) [ -f "$FAKE_DIR/pods.txt" ] && cat "$FAKE_DIR/pods.txt" ;;
+    *" delete pod "*)
+        pod=$(sed -E 's/.* delete pod ([^ ]+).*/\1/' <<<"$args")
+        if [ -f "$FAKE_DIR/pods.txt" ]; then
+            grep -v "^$pod " "$FAKE_DIR/pods.txt" > "$FAKE_DIR/pods.tmp" || true
+            mv "$FAKE_DIR/pods.tmp" "$FAKE_DIR/pods.txt"
+        fi ;;
     *" get pvc backend-state "*) echo pvc-1 ;;
     *" get pv pvc-1 "*) echo "$FAKE_DIR/pv" ;;
 esac
@@ -97,8 +116,59 @@ cat > "$tmp/bin/cloudflared" <<'EOF'
 #!/usr/bin/env bash
 echo "cloudflared $*" >> "$FAKE_LOG"
 EOF
+cat > "$tmp/bin/ctr" <<'EOF'
+#!/usr/bin/env bash
+echo "ctr $*" >> "$FAKE_LOG"
+case "$*" in
+    "images ls -q") [ -f "$FAKE_DIR/ctr-images" ] && cat "$FAKE_DIR/ctr-images" ;;
+    "images label "*) [ -z "${FAKE_LABEL_FAIL:-}" ] || exit 1 ;;
+    "images rm "*)
+        ref=${*##* }
+        if [ -f "$FAKE_DIR/ctr-images" ]; then
+            grep -vxF "$ref" "$FAKE_DIR/ctr-images" > "$FAKE_DIR/ctr.tmp" || true
+            mv "$FAKE_DIR/ctr.tmp" "$FAKE_DIR/ctr-images"
+        fi ;;
+esac
+exit 0
+EOF
+cat > "$tmp/bin/import" <<'EOF'
+#!/usr/bin/env bash
+echo "import $*" >> "$FAKE_LOG"
+line=$(cat)
+case $line in
+    docker.io/*)
+        grep -qxF "$line" "$FAKE_DIR/ctr-images" 2>/dev/null || printf '%s\n' "$line" >> "$FAKE_DIR/ctr-images" ;;
+esac
+exit 0
+EOF
+cat > "$tmp/bin/podman" <<'EOF'
+#!/usr/bin/env bash
+echo "podman $*" >> "$FAKE_LOG"
+case "$1" in
+    save)
+        grep -qxF "$2" "$FAKE_DIR/builder-images" 2>/dev/null || exit 1
+        printf '%s\n' "$2" ;;
+    image)
+        case "$2" in
+            inspect) grep -qxF "$3" "$FAKE_DIR/builder-images" 2>/dev/null || exit 1 ;;
+            rm)
+                ref=$3
+                if [ -f "$FAKE_DIR/builder-images" ]; then
+                    grep -vxF "$ref" "$FAKE_DIR/builder-images" > "$FAKE_DIR/builder.tmp" || true
+                    mv "$FAKE_DIR/builder.tmp" "$FAKE_DIR/builder-images"
+                fi ;;
+        esac ;;
+    build)
+        [ -z "${FAKE_BUILD_FAIL:-}" ] || exit 1
+        ref=""; prev=""
+        for a in "$@"; do [ "$prev" = "-t" ] && ref=$a; prev=$a; done
+        grep -qxF "$ref" "$FAKE_DIR/builder-images" 2>/dev/null || printf '%s\n' "$ref" >> "$FAKE_DIR/builder-images" ;;
+esac
+exit 0
+EOF
 chmod +x "$tmp/bin/"*
-for t in docker import systemctl; do ln -s "$tmp/bin/log" "$tmp/bin/$t"; done
+for t in docker systemctl; do ln -s "$tmp/bin/log" "$tmp/bin/$t"; done
+printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"1Mi"}}}\n' > "$tmp/configz.json"
 mkdir -p "$tmp/pv/data" "$tmp/tmpdir"
 python3 -I -c 'import sqlite3, sys
 sqlite3.connect(sys.argv[1]).executescript("create table t(x); insert into t values (1), (2);")' "$tmp/pv/data/viptv.sqlite"
@@ -107,8 +177,8 @@ print(sqlite3.connect(sys.argv[1]).execute("select count(*) from t").fetchone()[
 export PATH=$tmp/bin:$PATH
 
 export TMPDIR=$tmp/tmpdir FAKE_LOG=$tmp/log FAKE_DIR=$tmp K8S_DEV_CONFIG=$tmp/config.env DEV_GATEWAY_STATE=$gateway_state \
-    K8S_DEV_KUBECTL=$tmp/bin/kubectl K8S_DEV_SUDO=$tmp/bin/sudo K8S_DEV_DOCKER=$tmp/bin/docker K8S_DEV_BUILDER=$tmp/bin/docker \
-    K8S_DEV_IMPORT=$tmp/bin/import K8S_DEV_CLOUDFLARED=$tmp/bin/cloudflared K8S_DEV_SYSTEMCTL=$tmp/bin/systemctl
+    K8S_DEV_KUBECTL=$tmp/bin/kubectl K8S_DEV_SUDO=$tmp/bin/sudo K8S_DEV_DOCKER=$tmp/bin/docker K8S_DEV_BUILDER=$tmp/bin/podman \
+    K8S_DEV_CTR=$tmp/bin/ctr K8S_DEV_IMPORT=$tmp/bin/import K8S_DEV_CLOUDFLARED=$tmp/bin/cloudflared K8S_DEV_SYSTEMCTL=$tmp/bin/systemctl
 run() { : > "$FAKE_LOG"; out=$(timeout 30 "$script" "$@" 2>&1); code=$?; }
 
 echo "tracked manifests carry no private values:"
@@ -192,6 +262,16 @@ grep -q 'kind: Ingress' "$tmp"/applied-* && fail "apply exposed the hostnames be
 FAKE_EXPOSED=1 run apply
 grep -q 'kind: Ingress' "$tmp"/applied-* || fail "apply dropped the Ingresses of an exposed namespace"
 
+echo "apply removes leftover Failed and Evicted pods:"
+printf 'backend-old Failed Evicted\nbackend-crash Failed Error\ngateway-done Succeeded \nbackend-live Running \n' > "$tmp/pods.txt"
+run apply
+[ $code = 0 ] || fail "apply with leftover pods exited $code: $out"
+grep -q 'kubectl -n viptv delete pod backend-old --ignore-not-found' "$FAKE_LOG" || fail "apply kept an Evicted pod: $(cat "$FAKE_LOG")"
+grep -q 'kubectl -n viptv delete pod backend-crash --ignore-not-found' "$FAKE_LOG" || fail "apply kept a Failed pod: $(cat "$FAKE_LOG")"
+grep -q 'delete pod gateway-done' "$FAKE_LOG" && fail "apply deleted a Succeeded pod"
+grep -q 'delete pod backend-live' "$FAKE_LOG" && fail "apply deleted a Running pod"
+rm -f "$tmp/pods.txt"
+
 echo "put:"
 mkdir -p "$tmp/web-src" && echo new > "$tmp/web-src/REVISION"
 mkdir -p "$tmp/pv/web" && echo old > "$tmp/pv/web/REVISION"
@@ -237,6 +317,147 @@ grep -q 'delete namespace\|delete pvc' "$FAKE_LOG" && fail "rollback deleted clu
 grep -q 'systemctl restart viptv-kmp.service' "$FAKE_LOG" || fail "rollback did not start the tmux instance"
 ls -d "$state"/data.pre-rollback-* >/dev/null 2>&1 || fail "rollback overwrote the old host database instead of keeping it"
 [ "$(rows "$state/data/viptv.sqlite")" = 2 ] || fail "rollback did not copy the cluster database back to the host"
+
+reset_records() {
+    rm -f "$state/k8s"/*-revision "$state/k8s"/*-unready-since "$tmp/pods.txt"
+    printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"1Mi"}}}\n' > "$tmp/configz.json"
+}
+ref_b=viptv/backend:111111111111-aaaaaaaa
+ref_g=viptv/playback-gateway:222222222222
+
+echo "ensure-images is silent when all is well:"
+reset_records
+printf '%s\n' "$ref_b" > "$state/k8s/backend-image"
+printf '%s\n' "$ref_g" > "$state/k8s/gateway-image"
+printf 'docker.io/%s\ndocker.io/%s\n' "$ref_b" "$ref_g" > "$tmp/ctr-images"
+: > "$tmp/builder-images"
+run ensure-images
+[ $code = 0 ] || fail "a healthy ensure-images exited $code: $out"
+[ -z "$out" ] || fail "a healthy ensure-images printed: $out"
+grep -qE 'images (label|rm)|podman (build|save)|^import ' "$FAKE_LOG" && fail "a healthy ensure-images changed the image stores: $(cat "$FAKE_LOG")"
+[ -z "$(find "$state/k8s" -name '*-unready-since' -print -quit)" ] || fail "a healthy ensure-images left an unhealthy marker"
+
+echo "ensure-images re-imports a deployed image missing from k3s and pins it:"
+printf 'docker.io/%s\n' "$ref_g" > "$tmp/ctr-images"
+printf 'docker.io/%s\n' "$ref_b" > "$tmp/builder-images"
+run ensure-images
+[ $code = 0 ] || fail "ensure-images exited $code: $out"
+grep -q 'restored backend viptv/backend' <<<"$out" || fail "ensure-images did not report the restore: $out"
+grep -qF "ctr images label docker.io/$ref_b io.cri-containerd.pinned=pinned" "$FAKE_LOG" ||
+    fail "a restored image was not pinned: $(cat "$FAKE_LOG")"
+grep -qxF "docker.io/$ref_b" "$tmp/ctr-images" || fail "the restored image is not in k3s"
+
+echo "a failed label is an error:"
+printf 'docker.io/%s\n' "$ref_g" > "$tmp/ctr-images"
+printf 'docker.io/%s\n' "$ref_b" > "$tmp/builder-images"
+FAKE_LABEL_FAIL=1 run ensure-images
+[ $code != 0 ] || fail "ensure-images ignored a failed label: $out"
+grep -q 'could not label' <<<"$out" || fail "a failed label was silent or unclear: $out"
+
+echo "ensure-images rebuilds a missing gateway from the recorded commit:"
+gateway_src=$tmp/org/playback-gateway
+git init -q "$gateway_src"
+echo service > "$gateway_src/main.go"
+git -C "$gateway_src" add main.go
+git -C "$gateway_src" commit -q -m gateway
+gw_rev=$(git -C "$gateway_src" rev-parse HEAD)
+ref_g=viptv/playback-gateway:${gw_rev:0:12}
+reset_records
+printf '%s\n' "$ref_b" > "$state/k8s/backend-image"
+printf '%s\n' "$ref_g" > "$state/k8s/gateway-image"
+printf 'docker.io/%s\n' "$ref_b" > "$tmp/ctr-images"
+: > "$tmp/builder-images"
+run ensure-images
+[ $code = 0 ] || fail "gateway rebuild exited $code: $out"
+grep -q 'rebuilt and restored gateway' <<<"$out" || fail "ensure-images did not report the gateway rebuild: $out"
+grep -qF "podman build -t docker.io/$ref_g" "$FAKE_LOG" || fail "the gateway image was not rebuilt: $(cat "$FAKE_LOG")"
+grep -qF "ctr images label docker.io/$ref_g io.cri-containerd.pinned=pinned" "$FAKE_LOG" || fail "the rebuilt gateway was not pinned"
+grep -qxF "docker.io/$ref_g" "$tmp/ctr-images" || fail "the rebuilt gateway is not in k3s"
+
+echo "ensure-images rebuilds a missing backend from the recorded commit's binary:"
+mkdir -p "$state/bin"
+printf '#!/bin/sh\necho backend\n' > "$state/bin/viptv-server"
+chmod +x "$state/bin/viptv-server"
+be_rev=1234567890abcdef
+printf '%s\n' "$be_rev" > "$state/bin/REVISION"
+ref_b=viptv/backend:${be_rev:0:12}-$(sha256sum "$state/bin/viptv-server" | cut -c1-8)
+reset_records
+printf '%s\n' "$ref_b" > "$state/k8s/backend-image"
+printf '%s\n' "$ref_g" > "$state/k8s/gateway-image"
+printf 'docker.io/%s\n' "$ref_g" > "$tmp/ctr-images"
+: > "$tmp/builder-images"
+run ensure-images
+[ $code = 0 ] || fail "backend rebuild exited $code: $out"
+grep -q 'rebuilt and restored backend' <<<"$out" || fail "ensure-images did not report the backend rebuild: $out"
+grep -q "podman build -q -t docker.io/$ref_b -f .*/deploy/k8s/backend\.Dockerfile " "$FAKE_LOG" ||
+    fail "the backend image was not rebuilt from the recorded binary: $(cat "$FAKE_LOG")"
+grep -qxF "docker.io/$ref_b" "$tmp/ctr-images" || fail "the rebuilt backend is not in k3s"
+
+echo "ensure-images names the command when it cannot rebuild a missing image:"
+printf 'booted\n' > "$state/bin/REVISION"
+reset_records
+printf '%s\n' "$ref_b" > "$state/k8s/backend-image"
+printf '%s\n' "$ref_g" > "$state/k8s/gateway-image"
+printf 'docker.io/%s\n' "$ref_g" > "$tmp/ctr-images"
+: > "$tmp/builder-images"
+run ensure-images
+[ $code != 0 ] || fail "ensure-images hid an unrepairable image: $out"
+grep -q 'missing from k3s and the builder' <<<"$out" || fail "ensure-images did not say the image is unrepairable: $out"
+grep -q "deploy-backend <binary>" <<<"$out" || fail "ensure-images did not name the command to run: $out"
+
+echo "ensure-images reports an unready Deployment after the grace period:"
+ref_b=viptv/backend:333333333333-bbbbbbbb
+reset_records
+printf '%s\n' "$ref_b" > "$state/k8s/backend-image"
+printf '%s\n' "$ref_g" > "$state/k8s/gateway-image"
+printf 'docker.io/%s\ndocker.io/%s\n' "$ref_b" "$ref_g" > "$tmp/ctr-images"
+FAKE_BACKEND_READY=0 FAKE_GATEWAY_READY=1 run ensure-images
+[ $code = 0 ] || fail "ensure-images exited $code: $out"
+[ -z "$out" ] || fail "ensure-images reported before the grace period: $out"
+[ -s "$state/k8s/backend-unready-since" ] || fail "ensure-images did not record when the backend stopped being ready"
+printf '%s\n' "$(( $(date +%s) - 300 ))" > "$state/k8s/backend-unready-since"
+FAKE_BACKEND_READY=0 FAKE_GATEWAY_READY=1 run ensure-images
+[ $code = 0 ] || fail "ensure-images exited $code: $out"
+[ "$(wc -l <<<"$out")" = 1 ] || fail "expected one alert line: $out"
+grep -q '^k8s-dev: backend has no ready pod' <<<"$out" || fail "the unready alert is unclear: $out"
+FAKE_BACKEND_READY=1 FAKE_GATEWAY_READY=1 run ensure-images
+[ $code = 0 ] || fail "ensure-images exited $code: $out"
+[ -z "$out" ] || fail "a recovered deployment still alerted: $out"
+[ ! -e "$state/k8s/backend-unready-since" ] || fail "a recovered deployment kept its unhealthy marker"
+
+echo "ensure-images reports disk near the kubelet eviction limit:"
+printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"100%%"}}}\n' > "$tmp/configz.json"
+run ensure-images
+[ $code = 0 ] || fail "ensure-images exited $code: $out"
+[ "$(wc -l <<<"$out")" = 1 ] || fail "expected one disk alert line: $out"
+grep -q '^k8s-dev: disk free .*eviction limit.*nodefs.available 100%' <<<"$out" || fail "the disk alert is unclear: $out"
+
+echo "deploy pins the imported image and still prunes old ones:"
+reset_records
+printf 'viptv/backend:old1\nviptv/backend:old2\nviptv/backend:old3\nviptv/backend:old4\n' > "$state/k8s/backend-history"
+printf '%s\n' "$ref_g" > "$state/k8s/gateway-image"
+printf '%s\n' "$ref_g" > "$state/k8s/gateway-history"
+printf 'docker.io/%s\ndocker.io/viptv/backend:old1\ndocker.io/viptv/backend:old2\n' "$ref_g" > "$tmp/ctr-images"
+: > "$tmp/builder-images"
+mkdir -p "$tmp/deploy"
+printf '#!/bin/sh\necho hi\n' > "$tmp/deploy/viptv-server"
+chmod +x "$tmp/deploy/viptv-server"
+be_rev=abcdefabcdef1234
+ref_b=viptv/backend:${be_rev:0:12}-$(sha256sum "$tmp/deploy/viptv-server" | cut -c1-8)
+run deploy-backend "$tmp/deploy/viptv-server" "$be_rev"
+[ $code = 0 ] || fail "deploy-backend exited $code: $out"
+[ "$(cat "$state/k8s/backend-image")" = "$ref_b" ] || fail "deploy-backend recorded $(cat "$state/k8s/backend-image")"
+grep -qF "ctr images label docker.io/$ref_b io.cri-containerd.pinned=pinned" "$FAKE_LOG" || fail "deploy-backend did not pin its image: $(cat "$FAKE_LOG")"
+grep -qF "ctr images rm docker.io/viptv/backend:old1" "$FAKE_LOG" || fail "prune did not remove the oldest k3s image: $(cat "$FAKE_LOG")"
+grep -qF "ctr images rm docker.io/viptv/backend:old2" "$FAKE_LOG" || fail "prune did not remove the second oldest k3s image: $(cat "$FAKE_LOG")"
+grep -qF "podman image rm docker.io/viptv/backend:old1" "$FAKE_LOG" || fail "prune did not remove the oldest builder image: $(cat "$FAKE_LOG")"
+
+echo "a failed pin aborts the deploy without recording the new image:"
+be_rev=9999999999999999
+FAKE_LABEL_FAIL=1 run deploy-backend "$tmp/deploy/viptv-server" "$be_rev"
+[ $code != 0 ] || fail "deploy-backend ignored a failed label: $out"
+grep -q 'could not label' <<<"$out" || fail "a failed deploy label was silent or unclear: $out"
+[ "$(cat "$state/k8s/backend-image")" = "$ref_b" ] || fail "a failed pin recorded $(cat "$state/k8s/backend-image")"
 
 [ "$failures" = 0 ] || exit 1
 echo "k8s-dev: ok"

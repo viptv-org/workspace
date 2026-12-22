@@ -10,8 +10,12 @@
 #   k8s-dev.sh render [ingress]            print the manifests apply would send
 #   k8s-dev.sh deploy-backend <binary> <revision>
 #   k8s-dev.sh deploy-gateway <checkout> <revision>
-#                                          build an image, import it into k3s,
+#                                          build an image, import and pin it in k3s,
 #                                          roll out, undo the record on a failed rollout
+#   k8s-dev.sh ensure-images               re-import or rebuild deployed images missing
+#                                          from k3s and log one line when a Deployment
+#                                          has no ready pod or disk is near eviction;
+#                                          silent when all is well
 #   k8s-dev.sh gateway-image               deployed gateway image ID, loaded into docker
 #   k8s-dev.sh ready [backend|gateway]     Deployment has a ready pod
 #   k8s-dev.sh restart [backend|gateway|all]
@@ -27,8 +31,8 @@
 # ~/.local/state/viptv-gateway) holds the gateway env file. Deployed image refs
 # live in $KMP_STATE/k8s. Images are built with K8S_DEV_BUILDER (default
 # rootless podman: docker's data root sits on a slow SMR disk). Overrides for
-# tests: K8S_DEV_KUBECTL, K8S_DEV_SUDO, K8S_DEV_DOCKER, K8S_DEV_IMPORT,
-# K8S_DEV_CLOUDFLARED, K8S_DEV_SYSTEMCTL.
+# tests: K8S_DEV_KUBECTL, K8S_DEV_SUDO, K8S_DEV_DOCKER, K8S_DEV_BUILDER,
+# K8S_DEV_CTR, K8S_DEV_IMPORT, K8S_DEV_CLOUDFLARED, K8S_DEV_SYSTEMCTL.
 set -euo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
@@ -45,7 +49,8 @@ registries=$(mktemp)
 trap 'rm -f "$registries"' EXIT
 printf 'unqualified-search-registries = ["docker.io"]\nshort-name-mode = "permissive"\n' > "$registries"
 export CONTAINERS_REGISTRIES_CONF=$registries
-read -ra import <<<"${K8S_DEV_IMPORT:-sudo k3s ctr -n k8s.io images import -}"
+read -ra ctr <<<"${K8S_DEV_CTR:-${K8S_DEV_SUDO:-sudo} k3s ctr -n k8s.io}"
+read -ra import <<<"${K8S_DEV_IMPORT:-${K8S_DEV_SUDO:-sudo} k3s ctr -n k8s.io images import -}"
 read -ra cloudflared <<<"${K8S_DEV_CLOUDFLARED:-cloudflared}"
 read -ra systemctl <<<"${K8S_DEV_SYSTEMCTL:-systemctl --user}"
 
@@ -112,7 +117,18 @@ cmd_apply() {
     secret_from_env_file gateway-env "$gateway_state/env"
     render | "${kubectl[@]}" apply -f - >/dev/null
     if exposed; then render ingress | "${kubectl[@]}" apply -f - >/dev/null; fi
+    remove_failed_pods
     echo "applied namespace $ns"
+}
+
+remove_failed_pods() {
+    local name phase reason
+    while read -r name phase reason; do
+        [ -n "$name" ] || continue
+        if [ "$phase" = Failed ] || [ "$reason" = Evicted ]; then
+            k delete pod "$name" --ignore-not-found >/dev/null
+        fi
+    done < <(k get pods -o jsonpath='{range .items[*]}{.metadata.name} {.status.phase} {.status.reason}{"\n"}{end}' 2>/dev/null || true)
 }
 
 cmd_expose() {
@@ -123,7 +139,12 @@ cmd_expose() {
 wait_rollout() { k rollout status "deploy/$1" --timeout="${2:-300s}" >/dev/null; }
 
 # Podman names an unqualified tag localhost/..., which the pod's image ref would not match.
-import_image() { "${builder[@]}" save "docker.io/$1" | "${import[@]}" >/dev/null; }
+import_image() {
+    local ref=$1
+    "${builder[@]}" save "docker.io/$ref" | "${import[@]}" >/dev/null || die "could not import $ref into k3s"
+    "${ctr[@]}" images label "docker.io/$ref" io.cri-containerd.pinned=pinned >/dev/null ||
+        die "could not label $ref pinned in k3s"
+}
 
 # Keep the deployed image and the two before it; the rest only fill the disk.
 prune_images() {
@@ -132,17 +153,19 @@ prune_images() {
     keep=$(cat "$history.keep")
     sort -u "$history" | while read -r old; do
         grep -qxF "$old" <<<"$keep" && continue
-        "${sudo[@]}" k3s ctr -n k8s.io images rm "docker.io/$old" >/dev/null 2>&1 || true
+        "${ctr[@]}" images rm "docker.io/$old" >/dev/null 2>&1 || true
         "${builder[@]}" image rm "docker.io/$old" >/dev/null 2>&1 || true
     done
     mv "$history.keep" "$history"
 }
 
 roll_out() {
-    local kind=$1 ref=$2 previous
+    local kind=$1 ref=$2 revision=${3:-} previous previous_revision
     previous=$(cat "$records/$kind-image" 2>/dev/null || true)
-    import_image "$ref" || die "could not import $ref into k3s"
+    previous_revision=$(cat "$records/$kind-revision" 2>/dev/null || true)
+    import_image "$ref"
     printf '%s\n' "$ref" > "$records/$kind-image"
+    [ -z "$revision" ] || printf '%s\n' "$revision" > "$records/$kind-revision"
     if [ -s "$records/backend-image" ] && [ -s "$records/gateway-image" ]; then
         cmd_apply >/dev/null
     else
@@ -155,6 +178,11 @@ roll_out() {
         k logs "deploy/$kind" --tail=20 >&2 || true
         if [ -n "$previous" ]; then
             printf '%s\n' "$previous" > "$records/$kind-image"
+            if [ -n "$previous_revision" ]; then
+                printf '%s\n' "$previous_revision" > "$records/$kind-revision"
+            else
+                rm -f "$records/$kind-revision"
+            fi
             cmd_apply >/dev/null
             wait_rollout "$kind" || true
         fi
@@ -165,28 +193,171 @@ roll_out() {
     echo "$kind running $ref"
 }
 
-cmd_deploy_backend() {
-    local binary=${1:?usage: deploy-backend <binary> <revision>} revision=${2:?usage: deploy-backend <binary> <revision>} ctx ref
-    [ -x "$binary" ] || die "no backend binary at $binary" 2
-    mkdir -p "$records"
+build_backend_image() {
+    local binary=$1 revision=$2 ctx ref
     ctx=$(mktemp -d)
     cp "$binary" "$ctx/viptv-server"
     printf '%s\n' "$revision" > "$ctx/REVISION"
     ref=viptv/backend:${revision:0:12}-$(sha256sum "$binary" | cut -c1-8)
-    "${builder[@]}" build -q -t "docker.io/$ref" -f "$manifests/backend.Dockerfile" "$ctx" >/dev/null || { rm -rf "$ctx"; die "backend image build failed"; }
+    if ! "${builder[@]}" build -q -t "docker.io/$ref" -f "$manifests/backend.Dockerfile" "$ctx" >/dev/null; then
+        rm -rf "$ctx"
+        return 1
+    fi
     rm -rf "$ctx"
-    roll_out backend "$ref"
+    printf '%s\n' "$ref"
+}
+
+build_gateway_image() {
+    local checkout=$1 revision=$2 ctx ref
+    ctx=$(mktemp -d)
+    if ! git -C "$checkout" archive "$revision" 2>/dev/null | tar -x -C "$ctx" 2>/dev/null; then
+        rm -rf "$ctx"
+        return 1
+    fi
+    ref=viptv/playback-gateway:${revision:0:12}
+    if ! "${builder[@]}" build -t "docker.io/$ref" "$ctx" >/dev/null; then
+        rm -rf "$ctx"
+        return 1
+    fi
+    rm -rf "$ctx"
+    printf '%s\n' "$ref"
+}
+
+cmd_deploy_backend() {
+    local binary=${1:?usage: deploy-backend <binary> <revision>} revision=${2:?usage: deploy-backend <binary> <revision>} ref
+    [ -x "$binary" ] || die "no backend binary at $binary" 2
+    mkdir -p "$records"
+    ref=$(build_backend_image "$binary" "$revision") || die "backend image build failed"
+    roll_out backend "$ref" "$revision"
 }
 
 cmd_deploy_gateway() {
-    local checkout=${1:?usage: deploy-gateway <checkout> <revision>} revision=${2:?usage: deploy-gateway <checkout> <revision>} ctx ref
+    local checkout=${1:?usage: deploy-gateway <checkout> <revision>} revision=${2:?usage: deploy-gateway <checkout> <revision>} ref
     mkdir -p "$records"
-    ctx=$(mktemp -d)
-    git -C "$checkout" archive "$revision" | tar -x -C "$ctx" || { rm -rf "$ctx"; die "could not export $revision from $checkout"; }
-    ref=viptv/playback-gateway:${revision:0:12}
-    "${builder[@]}" build -t "docker.io/$ref" "$ctx" || { rm -rf "$ctx"; die "gateway image build failed"; }
-    rm -rf "$ctx"
-    roll_out gateway "$ref"
+    ref=$(build_gateway_image "$checkout" "$revision") || die "gateway image build failed"
+    roll_out gateway "$ref" "$revision"
+}
+
+recorded_revision() {
+    local kind=$1 ref=$2 revision tag
+    revision=$(cat "$records/$kind-revision" 2>/dev/null || true)
+    if [ -n "$revision" ]; then printf '%s\n' "$revision"; return 0; fi
+    tag=${ref##*:}
+    printf '%s\n' "${tag%%-*}"
+}
+
+build_from_recorded() {
+    local kind=$1 ref=$2 revision=$3 binary have built
+    case $kind in
+    backend)
+        binary=$KMP_STATE/bin/viptv-server
+        [ -x "$binary" ] || return 1
+        have=$(cat "$KMP_STATE/bin/REVISION" 2>/dev/null || true)
+        [ "${have#"$revision"}" != "$have" ] || return 1
+        [ "viptv/backend:${have:0:12}-$(sha256sum "$binary" | cut -c1-8)" = "$ref" ] || return 1
+        built=$(build_backend_image "$binary" "$have") || return 1
+        ;;
+    gateway)
+        [ "viptv/playback-gateway:${revision:0:12}" = "$ref" ] || return 1
+        built=$(build_gateway_image "${KMP_ROOT:-$ORG_ROOT}/playback-gateway" "$revision") || return 1
+        ;;
+    esac
+    [ "$built" = "$ref" ]
+}
+
+rebuild_hint() {
+    local kind=$1 revision=$3
+    case $kind in
+    backend) echo "build viptv-server at $revision and run: scripts/agents/k8s-dev.sh deploy-backend <binary> $revision" ;;
+    gateway) echo "run: scripts/agents/k8s-dev.sh deploy-gateway ${KMP_ROOT:-$ORG_ROOT}/playback-gateway $revision" ;;
+    esac
+}
+
+has_k3s_image() {
+    "${ctr[@]}" images ls -q 2>/dev/null | grep -qxF "docker.io/$1"
+}
+
+disk_alert() {
+    local node config rootfs
+    node=$(k get deploy backend -o jsonpath='{.spec.template.spec.nodeSelector.kubernetes\.io/hostname}' 2>/dev/null || true)
+    [ -n "$node" ] || node=$("${kubectl[@]}" get nodes -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+    [ -n "$node" ] || return 0
+    config=$("${kubectl[@]}" get --raw "/api/v1/nodes/$node/proxy/configz" 2>/dev/null || true)
+    [ -n "$config" ] || return 0
+    rootfs=/
+    [ -d /var/lib/kubelet ] && rootfs=/var/lib/kubelet
+    printf '%s' "$config" | python3 -I -c '
+import json, os, re, sys
+node, rootfs = sys.argv[1], sys.argv[2]
+try:
+    hard = json.load(sys.stdin)["kubeletconfig"]["evictionHard"]["nodefs.available"]
+except Exception:
+    sys.exit(0)
+st = os.statvfs(rootfs)
+total = st.f_frsize * st.f_blocks
+free = st.f_frsize * st.f_bavail
+m = re.fullmatch(r"([0-9.]+)%", hard)
+if m:
+    limit = total * float(m.group(1)) / 100
+else:
+    m = re.fullmatch(r"([0-9.]+)([KMGTPE]i?)?", hard)
+    if not m:
+        sys.exit(0)
+    units = {"Ki": 1024, "Mi": 1024**2, "Gi": 1024**3, "Ti": 1024**4, "Pi": 1024**5, "Ei": 1024**6,
+             "K": 1000, "M": 1000**2, "G": 1000**3, "T": 1000**4, "P": 1000**5, "E": 1000**6}
+    limit = float(m.group(1)) * units.get(m.group(2) or "", 1)
+if free <= limit:
+    print(f"disk free {free / 1024**3:.1f} GiB at or below kubelet eviction limit {limit / 1024**3:.1f} GiB (nodefs.available {hard} on {node})")
+' "$node" "$rootfs"
+}
+
+check_health() {
+    local alerts=() d spec ready since now age disk joined
+    now=$(date +%s)
+    for d in backend gateway; do
+        spec=$(k get deploy "$d" -o jsonpath='{.spec.replicas}' 2>/dev/null || true)
+        [ -n "$spec" ] || continue
+        ready=$(k get deploy "$d" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)
+        if [ "${spec:-0}" -gt 0 ] && [ "${ready:-0}" -lt 1 ]; then
+            since=$(cat "$records/$d-unready-since" 2>/dev/null || true)
+            if [ -z "$since" ]; then
+                mkdir -p "$records"
+                printf '%s\n' "$now" > "$records/$d-unready-since"
+                since=$now
+            fi
+            age=$((now - since))
+            [ "$age" -ge 180 ] && alerts+=("$d has no ready pod for $((age / 60))m")
+        else
+            rm -f "$records/$d-unready-since"
+        fi
+    done
+    disk=$(disk_alert || true)
+    [ -n "$disk" ] && alerts+=("$disk")
+    if [ "${#alerts[@]}" -gt 0 ]; then
+        printf -v joined '%s; ' "${alerts[@]}"
+        echo "k8s-dev: ${joined%; }"
+    fi
+}
+
+cmd_ensure_images() {
+    local kind ref revision
+    for kind in backend gateway; do
+        [ -s "$records/$kind-image" ] || continue
+        ref=$(cat "$records/$kind-image")
+        if has_k3s_image "$ref"; then continue; fi
+        revision=$(recorded_revision "$kind" "$ref")
+        if "${builder[@]}" image inspect "docker.io/$ref" >/dev/null 2>&1; then
+            import_image "$ref"
+            echo "k8s-dev: restored $kind $ref from the builder"
+        elif build_from_recorded "$kind" "$ref" "$revision"; then
+            import_image "$ref"
+            echo "k8s-dev: rebuilt and restored $kind $ref from commit $revision"
+        else
+            echo "k8s-dev: $kind image $ref is missing from k3s and the builder; $(rebuild_hint "$kind" "$ref" "$revision")" >&2
+            return 1
+        fi
+    done
+    check_health
 }
 
 cmd_gateway_image() {
@@ -361,6 +532,7 @@ case "${1:-}" in
     render) render "${2:-}" ;;
     deploy-backend) cmd_deploy_backend "${2:-}" "${3:-}" ;;
     deploy-gateway) cmd_deploy_gateway "${2:-}" "${3:-}" ;;
+    ensure-images) cmd_ensure_images ;;
     gateway-image) cmd_gateway_image ;;
     ready) cmd_ready "${2:-}" ;;
     restart) cmd_restart "${2:-all}" ;;
@@ -371,5 +543,5 @@ case "${1:-}" in
     url) cmd_url ;;
     status) cmd_status ;;
     rollback) cmd_rollback ;;
-    *) sed -n '2,27p' "$0"; exit 2 ;;
+    *) sed -n '2,35p' "$0"; exit 2 ;;
 esac

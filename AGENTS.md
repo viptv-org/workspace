@@ -105,6 +105,9 @@ still wait for iOS. Subagents read `docs/agents/work-brief.md`.
 - Docker needs `sudo` (passwordless).
 - The KMP dev instance (backend, gateway) runs in the k3s namespace `viptv`,
   driven by `scripts/agents/k8s-dev.sh` and the ignored `.kmp-dev/kmp.sh`.
+  `k8s-dev.sh ensure-images` restores evicted images and reports a deployment
+  with no ready pod or disk near the kubelet eviction limit; the systemd --user
+  timer in `deploy/systemd/viptv-k8s-dev.timer` runs it every two minutes.
   Other namespaces on the cluster belong to other projects: never touch them.
 - Scripts here are plain bash; on Windows use Git Bash or WSL2.
 
