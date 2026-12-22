@@ -64,7 +64,7 @@ portable_runtime_mpv() {
     fi
     if [ ! -d "$store/$key" ]; then
         stage=$store/.build.$key.$$
-        rm -rf -- "$stage"
+        rm -rf -- "${store:?}/.build.$key".*
         mkdir -p "$stage"
         if ! (cd -- "$app" && python3 tools/build_linux_mpv_runtime.py \
                 --output "$stage/runtime" --cache "$store/sources/linux-mpv") >&2 || \
@@ -104,7 +104,7 @@ portable_runtime_jdk() {
     fi
     if [ ! -d "$store/$key" ]; then
         stage=$store/.build.$key.$$
-        rm -rf -- "$stage"
+        rm -rf -- "${store:?}/.build.$key".*
         mkdir -p "$stage"
         if ! _portable_download "$PORTABLE_JDK_URL" "$stage/$(basename "$PORTABLE_JDK_URL")" "$PORTABLE_JDK_SHA256" || \
            ! tar -xzf "$stage/$(basename "$PORTABLE_JDK_URL")" -C "$stage" || \

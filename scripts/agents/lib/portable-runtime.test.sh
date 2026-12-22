@@ -59,6 +59,10 @@ repaired=$(portable_runtime_mpv "$app" "$store")
 [ "$(cat "$TEST_COUNT")" = 2 ] || fail "a runtime that fails verification was not rebuilt"
 [ "$repaired" = "$path" ] || fail "the rebuilt runtime printed '$repaired'"
 
+mkdir -p "$store/.build.linux-mpv-runtime-v2-killed.1/runtime"
+TEST_KEY=linux-mpv-runtime-v2-killed portable_runtime_mpv "$app" "$store" >/dev/null
+[ ! -e "$store/.build.linux-mpv-runtime-v2-killed.1" ] || fail "a killed build's stage was left behind"
+
 TEST_KEY=linux-mpv-runtime-v2-fail TEST_VERIFY=fail portable_runtime_mpv "$app" "$store" 2>/dev/null
 [ $? -ne 0 ] || fail "a failed verification returned success"
 [ ! -e "$store/linux-mpv-runtime-v2-fail" ] || fail "a refused runtime was stored"
