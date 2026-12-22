@@ -33,6 +33,8 @@ git config --global protocol.file.allow always
 
 git init -q "$org"
 cp -r "$here/.." "$agents"
+# Merge trains wait while a process named after the real gate runs.
+mv "$agents/app-batch-gate.sh" "$agents/gate-under-test.sh"
 printf '#!/usr/bin/env bash\nexec "$@"\n' > "$agents/heavy.sh"
 printf '#!/usr/bin/env bash\n' | tee "$agents/lib/prune-targets.sh" "$HOME/.local/android-sdk/platform-tools/adb" "$tmp/bin/gh" > /dev/null
 cat > "$tmp/put-out.sh" <<'SH'
@@ -87,7 +89,7 @@ touch "$org/app/local.properties"
 edge() { git -C "$tmp/seed" push -q -f origin "$1:refs/heads/edge"; }
 main() { git --git-dir="$APP_REMOTE" rev-parse main; }
 tags() { git --git-dir="$APP_REMOTE" tag -l | wc -l; }
-gate() { timeout 60 bash "$agents/app-batch-gate.sh" > "$tmp/out" 2>&1; code=$?; }
+gate() { timeout 60 bash "$agents/gate-under-test.sh" > "$tmp/out" 2>&1; code=$?; }
 
 # scene <name>: main and edge at c0 and c1, nothing built, a new fake GitHub.
 scene() {
