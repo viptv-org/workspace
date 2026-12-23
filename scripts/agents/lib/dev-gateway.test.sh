@@ -5,7 +5,8 @@
 # moves anything in a dry run; check refuses a gateway behind main or behind the
 # backend's pin and runs the backend's contract test on the deployed image;
 # release updates the dev backend only after a passing check; and the backend
-# gate releases the dev instance after every promotion.
+# gate releases the dev instance after every promotion. What they build and test
+# goes first in heavy.sh.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 script=$here/../dev-gateway.sh
@@ -34,7 +35,7 @@ cat > "$tmp/bin/k8s" <<'EOF'
 echo "k8s $*" >> "$FAKE_LOG"
 case "$1" in
     ready) [ "${FAKE_RUNNING:-1}" = 1 ] ;;
-    deploy-gateway) [ -z "${FAKE_BUILD_FAIL:-}" ] ;;
+    deploy-gateway) echo "deploy ${VIPTV_HEAVY_PRIORITY:-none}" >> "$FAKE_PRIORITY"; [ -z "${FAKE_BUILD_FAIL:-}" ] ;;
     gateway-image) echo sha256:0123456789abcdef0123 ;;
 esac
 EOF
@@ -42,7 +43,7 @@ cat > "$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$FAKE_LOG"
 case "$*" in
-    contract*) [ -z "${FAKE_CONTRACT_FAIL:-}" ] ;;
+    contract*) echo "contract ${VIPTV_HEAVY_PRIORITY:-none}" >> "$FAKE_PRIORITY"; [ -z "${FAKE_CONTRACT_FAIL:-}" ] ;;
 esac
 EOF
 chmod +x "$tmp/bin/k8s" "$tmp/bin/docker"
@@ -60,7 +61,8 @@ timeout 10 "$script" sync >> "$tmp/update.log" 2>&1 || echo "nested sync failed"
 EOF
 chmod +x "$tmp/update"
 
-export FAKE_LOG=$tmp/docker.log VIPTV_HEAVY_SLOT=test DEV_GATEWAY_CHECKOUT=$tmp/gateway DEV_GATEWAY_STATE=$state \
+unset VIPTV_HEAVY_PRIORITY
+export FAKE_LOG=$tmp/docker.log FAKE_PRIORITY=$tmp/priority VIPTV_HEAVY_SLOT=test DEV_GATEWAY_CHECKOUT=$tmp/gateway DEV_GATEWAY_STATE=$state \
     DEV_GATEWAY_K8S=$tmp/bin/k8s DEV_GATEWAY_DOCKER=$tmp/bin/docker DEV_BACKEND_UPDATE=$tmp/update
 run() { : > "$FAKE_LOG"; out=$(timeout 30 "$script" "$@" 2>&1); code=$?; }
 head_of() { git -C "$tmp/gateway" rev-parse HEAD; }
@@ -126,8 +128,13 @@ run release "$backend"
 grep -q updated "$tmp/update.log" || fail "release did not update the dev backend: $out"
 grep -q 'gateway current' "$tmp/update.log" || fail "the dev backend update could not sync the gateway: $(cat "$tmp/update.log")"
 
-echo "backend gate releases the dev instance after each promotion:"
+echo "release steps for heavy.sh:"
+[ "$(sort -u "$FAKE_PRIORITY" | paste -sd,)" = "contract 1,deploy 1" ] ||
+    fail "the gateway build and the contract test ran as: $(sort "$FAKE_PRIORITY" | uniq -c)"
 gate=$here/../backend-batch-gate.sh
+grep -B99 'heavy.sh' "$gate" | grep -q '^export VIPTV_HEAVY_PRIORITY=1$' || fail "the backend gate's suite is no release step"
+
+echo "backend gate releases the dev instance after each promotion:"
 promotes=$(grep -c 'promote.sh" backend' "$gate")
 released=$(grep -A1 'promote.sh" backend' "$gate" | grep -c release_dev)
 [ "$promotes" -gt 0 ] && [ "$promotes" = "$released" ] ||

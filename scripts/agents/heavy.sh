@@ -6,7 +6,13 @@
 # The command sees VIPTV_HEAVY_SLOT=<lock path>; a nested heavy.sh, or a tool
 # that checks it (app tools/dev-build.sh), reuses that slot instead of taking a
 # second one. Each start appends "<utc> slot=<n> waited=<s>s <cwd> <command>"
-# to VIPTV_HEAVY_LOG (default /tmp/viptv-heavy.log).
+# to VIPTV_HEAVY_LOG (default /tmp/viptv-heavy.log), with "priority" before the
+# cwd for a release step.
+# Callers wait in line in <lock dir>/viptv-heavy-queue: release steps first
+# (VIPTV_HEAVY_PRIORITY=1, set by the batch gates, dev-gateway.sh and
+# web-sync.sh, never by hand), then whoever waits longest. Only the first in line
+# looks for a free slot, every VIPTV_HEAVY_POLL seconds (default 1). A place in
+# line counts while its caller holds the lock on it, so a killed caller loses it.
 # With CARGO_TARGET_DIR set to the shared VIPTV_SHARED_TARGET, the command runs
 # under that dir's lock, and a switch of worktree first touches the worktree's
 # .rs and Cargo.toml files: cargo's fingerprints ignore the worktree path.
@@ -27,12 +33,14 @@ if disk=$(fast_disk); then
     esac
 fi
 dir=${VIPTV_HEAVY_LOCK_DIR:-/tmp}
-slots=${VIPTV_HEAVY_SLOTS:-$(cat "$dir/viptv-heavy-slots" 2>/dev/null || echo 3)}
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(cat "$dir/viptv-cargo-jobs" 2>/dev/null || echo 8)}
 log=${VIPTV_HEAVY_LOG:-/tmp/viptv-heavy.log}
 [ $# -gt 0 ] || { echo "usage: $0 <command> [args...]" >&2; exit 2; }
 [ -z "${VIPTV_HEAVY_SLOT:-}" ] || exec "$@"
-start=$SECONDS
+start=$SECONDS rank=1 priority= held=
+[ "${VIPTV_HEAVY_PRIORITY:-}" != 1 ] || { rank=0; priority="priority "; }
+queue=$dir/viptv-heavy-queue
+place=$queue/$rank-$(date +%s%N)-$$
 shared=${VIPTV_SHARED_TARGET:-/srv/fast/rust-target-viptv}
 if [ "${CARGO_TARGET_DIR:-}" = "$shared" ]; then
     mkdir -p "$shared"
@@ -44,16 +52,39 @@ if [ "${CARGO_TARGET_DIR:-}" = "$shared" ]; then
         printf '%s\n' "$top" > "$shared/.worktree"
     fi
 fi
+close_place() { [ -z "$held" ] || exec {held}>&-; }
+get_in_line() {
+    mkdir -p "$queue"
+    while exec {held}>>"$place"; do
+        flock "$held"
+        [ ! "$place" -ef "/dev/fd/$held" ] || return 0
+        close_place
+    done
+}
+first_in_line() {
+    local other
+    for other in "$queue"/*; do
+        [[ $other < $place ]] || continue
+        flock -n -E 75 "$other" rm -f -- "$other"
+        [ $? != 75 ] || return 1
+    done
+}
+
+get_in_line
 while :; do
+    slots=0
+    ! first_in_line || slots=${VIPTV_HEAVY_SLOTS:-$(cat "$dir/viptv-heavy-slots" 2>/dev/null || echo 3)}
     for i in $(seq 1 "$slots"); do
         lock=$dir/viptv-heavy-build.lock; [ "$i" -gt 1 ] && lock=$dir/viptv-heavy-build-$i.lock
         exec 9>>"$lock"
         if flock -n 9; then
-            printf '%s slot=%s waited=%ss %s %s\n' "$(date -u +%FT%TZ)" "$i" "$((SECONDS - start))" "$PWD" "$*" >> "$log" 2>/dev/null
+            rm -f -- "$place"
+            close_place
+            printf '%s slot=%s waited=%ss %s%s %s\n' "$(date -u +%FT%TZ)" "$i" "$((SECONDS - start))" "$priority" "$PWD" "$*" >> "$log" 2>/dev/null
             export VIPTV_HEAVY_SLOT=$lock
             exec "$@"   # the command inherits fd 9 and holds the slot until it exits
         fi
         exec 9>&-
     done
-    sleep 5
+    (close_place; exec sleep "${VIPTV_HEAVY_POLL:-1}")
 done

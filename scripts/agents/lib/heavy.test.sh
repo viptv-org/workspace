@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Checks heavy.sh: a command sees the slot it holds, a nested heavy.sh reuses
 # that slot instead of taking another, a busy slot sends the command to the
-# next one, every start is logged with its wait, the shared cargo target
-# touches a worktree's sources only when it switches to that worktree, and a
-# configured fast disk gives the command TMPDIR and JVMs java.io.tmpdir there.
+# next one, every start is logged with its wait, release steps go first and the
+# rest first come first served, a killed waiter blocks nobody, the slot limit
+# holds next to callers that don't queue, the shared cargo target touches a
+# worktree's sources only when it switches to that worktree, and a configured
+# fast disk gives the command TMPDIR and JVMs java.io.tmpdir there.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 heavy=$here/../heavy.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export VIPTV_HEAVY_LOCK_DIR=$tmp VIPTV_HEAVY_LOG=$tmp/heavy.log VIPTV_HEAVY_SLOTS=2
-unset VIPTV_HEAVY_SLOT
+export VIPTV_HEAVY_POLL=0.1
+unset VIPTV_HEAVY_SLOT VIPTV_HEAVY_PRIORITY
 failures=0
 fail() { echo "FAIL: $*" >&2; failures=$((failures + 1)); }
 free() { flock -n "$1" true; }
@@ -32,6 +35,123 @@ free "$tmp/viptv-heavy-build.lock" || fail "slot 1 stayed held"
 lines=$(grep -c ' waited=[0-9]*s ' "$tmp/heavy.log")
 [ "$lines" = 3 ] || fail "expected 3 logged starts, got $lines: $(cat "$tmp/heavy.log")"
 grep -q 'slot=2 waited=0s' "$tmp/heavy.log" || fail "the busy-slot start was not logged as slot 2"
+
+line=$tmp/viptv-heavy-queue
+until_true() { local n; for n in $(seq 100); do "$@" && return 0; sleep 0.1; done; return 1; }
+waiting() { [ "$(find "$line" -type f 2>/dev/null | wc -l)" = "$1" ]; }
+ran() { [ "$(paste -sd' ' "$tmp/ran" 2>/dev/null)" = "$1" ]; }
+# all_ran <names>: these ran in this order, and nobody is left waiting.
+all_ran() {
+    until_true ran "$1" || { fail "$scene: ran $(paste -sd' ' "$tmp/ran" 2>/dev/null)"; kill $(jobs -p); }
+    wait 2>/dev/null
+}
+# scene <name> <slots>: an empty ledger, line and log.
+scene() { scene=$1; export VIPTV_HEAVY_SLOTS=$2; rm -rf "$tmp/ran" "$tmp/go" "$line"; : > "$VIPTV_HEAVY_LOG"; echo "$1"; }
+# joins <n> <name>: starts a caller that notes its name, and waits until n are in line.
+joins() {
+    "$heavy" bash -c 'echo "$1" >> "$0"' "$tmp/ran" "$2" &
+    until_true waiting "$1" || fail "$scene: $2 did not get in line as number $1"
+}
+holds() { "$heavy" bash -c 'until [ -e "$0/go" ]; do sleep 0.05; done; "$1" bash -c "echo nested >> $0/ran"' "$tmp" "$heavy" & }
+
+scene "release steps go first, then first come first served; a nested call doesn't queue" 1
+holds
+until_true grep -q slot=1 "$VIPTV_HEAVY_LOG" || fail "$scene: slot 1 was not taken"
+joins 1 a
+joins 2 b
+VIPTV_HEAVY_PRIORITY=1 joins 3 release-1
+VIPTV_HEAVY_PRIORITY=1 joins 4 release-2
+joins 5 c
+touch "$tmp/go"
+all_ran "nested release-1 release-2 a b c"
+[ "$(grep -c ' waited=[0-9]*s priority /.* release-[12]$' "$VIPTV_HEAVY_LOG")" = 2 ] && [ "$(grep -c priority "$VIPTV_HEAVY_LOG")" = 2 ] ||
+    fail "$scene: the log does not name exactly the two release steps: $(cat "$VIPTV_HEAVY_LOG")"
+waiting 0 || fail "$scene: left in line: $(ls "$line")"
+
+scene "a killed waiter blocks nobody" 1
+holds
+until_true grep -q slot=1 "$VIPTV_HEAVY_LOG" || fail "$scene: slot 1 was not taken"
+export VIPTV_HEAVY_POLL=20
+VIPTV_HEAVY_PRIORITY=1 joins 1 killed-release
+killed=($!)
+joins 2 killed
+killed+=($!)
+joins 3 terminated
+killed+=($!)
+export VIPTV_HEAVY_POLL=0.1
+joins 4 next
+until_true pgrep -P "${killed[2]}" -x sleep > /dev/null || fail "$scene: the waiters don't sleep between looks"
+sleepers=$(for pid in "${killed[@]}"; do pgrep -P "$pid"; done)
+kill -9 "${killed[0]}" "${killed[1]}"
+kill "${killed[2]}"
+touch "$tmp/go"
+all_ran "nested next"
+kill $sleepers 2>/dev/null
+waiting 0 || fail "$scene: left in line: $(ls "$line")"
+
+scene "the slot limit holds for many waiters, old ones and plain flock callers" 3
+mkdir -p "$tmp/now"
+cat > "$tmp/work" <<'SH'
+#!/usr/bin/env bash
+# Runs until three have been at work together, and notes how many it saw.
+touch "$1/now/$$"
+for n in $(seq 100); do
+    seen=$(ls "$1/now" | wc -l)
+    echo "$seen" >> "$1/seen"
+    [ "$seen" -lt 3 ] || touch "$1/three"
+    [ ! -e "$1/three" ] || break
+    sleep 0.05
+done
+sleep 0.1
+rm "$1/now/$$"
+echo ran >> "$1/ran"
+SH
+chmod +x "$tmp/work"
+# polls: takes any free slot without getting in line.
+polls() {
+    while :; do
+        for lock in "$tmp"/viptv-heavy-build{,-2,-3}.lock; do
+            exec 9>>"$lock"
+            flock -n 9 && exec "$@"
+            exec 9>&-
+        done
+        sleep 0.1
+    done
+}
+for n in 1 2 3 4; do
+    "$heavy" "$tmp/work" "$tmp" &
+    VIPTV_HEAVY_PRIORITY=1 "$heavy" "$tmp/work" "$tmp" &
+    polls "$tmp/work" "$tmp" &
+    "$heavy" "$tmp/work" "$tmp" &
+    flock "$tmp/viptv-heavy-build.lock" "$tmp/work" "$tmp" &
+done
+all_ran "$(yes ran | head -20 | paste -sd' ')"
+[ "$(sort -n "$tmp/seen" | tail -1)" = 3 ] || fail "$scene: $(sort -n "$tmp/seen" | tail -1) ran at once"
+waiting 0 || fail "$scene: left in line: $(ls "$line")"
+
+scene "a caller that waits for the shared cargo target holds nobody up" 2
+git init -q "$tmp/sharing"
+sharing() { (cd "$tmp/sharing" && VIPTV_SHARED_TARGET=$tmp/one CARGO_TARGET_DIR=$tmp/one "$heavy" "$@"); }
+sharing bash -c 'until [ -e "$0/go" ]; do sleep 0.05; done' "$tmp" &
+until_true grep -q slot=1 "$VIPTV_HEAVY_LOG" || fail "$scene: slot 1 was not taken"
+VIPTV_HEAVY_PRIORITY=1 sharing bash -c 'echo second >> "$0"' "$tmp/ran" &
+sleep 0.5
+"$heavy" bash -c 'echo other >> "$0"' "$tmp/ran" &
+until_true ran other || fail "$scene: ran $(paste -sd' ' "$tmp/ran" 2>/dev/null)"
+touch "$tmp/go"
+all_ran "other second"
+
+scene "a changed slot count reaches the callers in line" 1
+echo 1 > "$tmp/viptv-heavy-slots"
+unset VIPTV_HEAVY_SLOTS
+holds
+until_true grep -q slot=1 "$VIPTV_HEAVY_LOG" || fail "$scene: slot 1 was not taken"
+joins 1 a
+echo 2 > "$tmp/viptv-heavy-slots"
+until_true ran a || fail "$scene: the caller in line did not take the new slot"
+touch "$tmp/go"
+all_ran "a nested"
+export VIPTV_HEAVY_SLOTS=2
 
 shared=$tmp/shared
 for w in a b; do
