@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Where a claim puts its worktree and its build temp files.
-# VIPTV_FAST_DISK, else the first non-comment line of <org>/.local-fast-disk,
-# names a directory on a fast disk: a claim's parent folder lives at
-# <disk>/worktrees/<repo>-<n> and the documented <repo>-<n> path is a symlink
-# to it, and heavy.sh puts TMPDIR at <disk>/tmp. Unconfigured, both keep
-# today's paths. Source after root.sh.
+# Where a claim, gate or web-sync worktree puts its worktree and its build temp
+# files. VIPTV_FAST_DISK, else the first non-comment line of
+# <org>/.local-fast-disk, names a directory on a fast disk: a claim's parent
+# folder lives at <disk>/worktrees/<repo>-<n> and the documented <repo>-<n> path
+# is a symlink to it; gate and web-sync worktrees live at
+# <disk>/worktrees/<name>/<repo> with /tmp/viptv-wt/<name> as the symlink; and
+# heavy.sh puts TMPDIR at <disk>/tmp. Unconfigured, all keep today's paths.
+# Source after root.sh.
 # VIPTV_FAST_DISK_FILE and VIPTV_BACKEND_WT_ROOT are the test overrides.
 
 fast_disk_setting() {
@@ -38,6 +40,56 @@ fast_disk() {
 
 backend_wt_root() {
     realpath -m -- "${VIPTV_BACKEND_WT_ROOT:-/tmp/viptv-wt}"
+}
+
+is_shared_worktree_name() {
+    case $1 in
+        gate-app|gate-backend|web-sync) return 0 ;;
+    esac
+    return 1
+}
+
+# A gate's or web-sync's documented path, and the fast-disk parent it gets
+# when the fast disk is configured and no worktree exists at the old path yet.
+shared_worktree_path() {
+    local name=$1 repo=$2 old_parent old_wt disk fast_parent fast_wt
+    old_parent=$(backend_wt_root)/$name
+    old_wt=$old_parent/$repo
+    if ! disk=$(fast_disk); then
+        printf '%s\n' "$old_wt"
+        return 0
+    fi
+    fast_parent=$disk/worktrees/$name
+    fast_wt=$fast_parent/$repo
+    if [ -L "$old_parent" ]; then
+        if [ "$(realpath -m -- "$old_parent")" = "$(realpath -m -- "$fast_parent")" ]; then
+            printf '%s\n' "$fast_wt"
+        else
+            printf '%s\n' "$old_wt"
+        fi
+        return 0
+    fi
+    if [ -e "$old_wt" ] || [ -L "$old_wt" ]; then
+        printf '%s\n' "$old_wt"
+        return 0
+    fi
+    if [ -e "$old_parent" ]; then
+        if [ ! -d "$old_parent" ] || [ -n "$(ls -A -- "$old_parent" 2>/dev/null)" ]; then
+            printf '%s\n' "$old_wt"
+            return 0
+        fi
+        rmdir -- "$old_parent" 2>/dev/null || { printf '%s\n' "$old_wt"; return 0; }
+    fi
+    mkdir -p -- "$(dirname -- "$old_parent")" "$fast_parent" || return 1
+    if ! ln -sT -- "$fast_parent" "$old_parent" 2>/dev/null; then
+        if [ -L "$old_parent" ] && [ "$(realpath -m -- "$old_parent")" = "$(realpath -m -- "$fast_parent")" ]; then
+            printf '%s\n' "$fast_wt"
+        else
+            printf '%s\n' "$old_wt"
+        fi
+        return 0
+    fi
+    printf '%s\n' "$fast_wt"
 }
 
 # A claim's documented path. It is a symlink to the claim's parent when the
@@ -83,6 +135,7 @@ remove_agent_worktree() {
     parent=$(dirname -- "$real")
     base=$(basename -- "$parent")
     [ "$(basename -- "$real")" = "$repo" ] || return 1
+    ! is_shared_worktree_name "$base" || return 1
     roots=$(worktree_roots)
     while IFS= read -r root; do
         [ "$(dirname -- "$parent")" = "$root" ] && ok=1

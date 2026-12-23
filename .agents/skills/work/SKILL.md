@@ -103,7 +103,11 @@ worktree is `.worktrees/<repo>-<n>/<repo>`, except `backend`, which uses
 inside the workspace and breaks backend tests. With `VIPTV_FAST_DISK` set (or
 `<org>/.local-fast-disk` holding its path), the worktree itself lives in
 `<disk>/worktrees/<repo>-<n>/<repo>` and the path above is a symlink to it;
-`heavy.sh` then builds with `TMPDIR` and `java.io.tmpdir` in `<disk>/tmp`.
+gate and web-sync worktrees also move to `<disk>/worktrees/<name>/<repo>` with
+`/tmp/viptv-wt/<name>` as a symlink, unless a real worktree already exists at
+the old path. `heavy.sh` then builds with `TMPDIR` and `java.io.tmpdir` in
+`<disk>/tmp`, whose entries older than 3 days that no process holds are pruned
+when a gate or merge runs.
 
 ## 4. Dispatch one subagent per issue
 
