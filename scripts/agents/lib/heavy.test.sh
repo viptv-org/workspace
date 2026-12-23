@@ -5,7 +5,9 @@
 # rest first come first served, a killed waiter blocks nobody, the slot limit
 # holds next to callers that don't queue, the shared cargo target touches a
 # worktree's sources only when it switches to that worktree, and a configured
-# fast disk gives the command TMPDIR and JVMs java.io.tmpdir there.
+# fast disk gives the command TMPDIR and JVMs java.io.tmpdir there. A
+# playback-gateway clone in the org root reaches the command as
+# VIPTV_PLAYBACK_GATEWAY.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 heavy=$here/../heavy.sh
@@ -187,6 +189,19 @@ if java=$(command -v java); then
         "$heavy" "$java" -XshowSettings:properties -version 2>&1 | sed -n 's/^ *java.io.tmpdir = //p')
     [ "$seen" = "$fast/tmp" ] || fail "a JVM under heavy.sh saw java.io.tmpdir '$seen'"
 fi
+
+org=$tmp/org
+mkdir -p "$org/scripts/agents/lib"
+cp "$heavy" "$org/scripts/agents/"
+cp "$here/root.sh" "$here/worktree-disk.sh" "$org/scripts/agents/lib/"
+gateway() { (cd "$tmp" && env -u VIPTV_PLAYBACK_GATEWAY "$@" "$org/scripts/agents/heavy.sh" bash -c 'echo "${VIPTV_PLAYBACK_GATEWAY-unset}"'); }
+seen=$(gateway)
+[ "$seen" = unset ] || fail "without a gateway clone the command got '$seen'"
+git init -q "$org/playback-gateway"
+seen=$(gateway)
+[ "$seen" = "$org/playback-gateway" ] || fail "with a gateway clone the command got '$seen'"
+seen=$(gateway VIPTV_PLAYBACK_GATEWAY=/own)
+[ "$seen" = /own ] || fail "the caller's own gateway path became '$seen'"
 
 [ "$failures" = 0 ] && echo "heavy.sh: all checks passed"
 exit "$failures"
