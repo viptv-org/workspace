@@ -100,3 +100,10 @@ Only when the issue or the orchestrator allows it:
 - install with `adb install -r` only; never uninstall, clear data, sign out or
   switch the owner's profile;
 - use the dev instance's QA profile (controls in the ignored `.kmp-dev/`).
+
+On every device, your own emulators included:
+
+- never read a saved login (`~/.local/state`, `.env`, key stores) or sign in as
+  a person. Use fake-server tests, "Use without an account" or the QA profile;
+  if none is enough, report that and stop;
+- never type a secret on a device: the next screen dump copies it into your log.
