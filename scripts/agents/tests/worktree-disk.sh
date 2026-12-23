@@ -55,8 +55,10 @@ case "$1 $2" in
             *) shift ;;
         esac
     done
-    git -C "$ORG_FAKE/$repo" worktree add -q -b "$branch" "$wt" "origin/$base" ;;
-"issue edit"|"issue comment") ;;
+    git -C "$ORG_FAKE/$repo" worktree add -q -b "$branch" "$wt" "origin/$base" &&
+        git -C "$ORG_FAKE/$repo" push -q -u origin "$branch" ;;
+"issue edit") echo "$*" >> "$FAKE/edits" ;;
+"issue comment") echo "$*" >> "$FAKE/comments" ;;
 "pr checks") cat "$FAKE/checks" ;;
 "pr view")
     case "$*" in
@@ -125,6 +127,7 @@ check '[ -e "$tmp/tmpwt/backend-9/backend/.git" ]' "configured backend: the docu
 claim tv-web 8 fix/8-x
 code=$?
 check '[ "$code" = 3 ]' "configured claim twice: exit 3"
+grep -q "already has a worktree at $tmp/fast/worktrees/tv-web-8/tv-web" "$tmp/out" || fail "configured claim twice: the worktree path is not named"
 
 # --- merging removes the worktree, its fast-disk folder and the symlink
 echo '[{"name":"checks","bucket":"pass"}]' > "$FAKE/checks"
@@ -209,6 +212,84 @@ export VIPTV_FAST_DISK=$tmp/missing
 disk=$(fast_disk 2>"$tmp/out")
 check '[ -z "$disk" ]' "config: a missing fast disk is not used"
 grep -q 'is not a directory' "$tmp/out" || fail "config: the missing fast disk is not reported"
+
+# --- a leftover documented path is settled before anything is created
+setup
+mkdir -p "$tmp/fast" "$tmp/elsewhere"
+export VIPTV_FAST_DISK=$tmp/fast
+reset_fake() { : > "$FAKE/edits"; : > "$FAKE/comments"; }
+no_claim() {
+    local repo=$1 n=$2 label=$3
+    git -C "$tmp/$repo.git" rev-parse --verify --quiet "fix/$n-x" > /dev/null && fail "$label: a branch was created on the remote"
+    git -C "$org/$repo" worktree list --porcelain | grep -q "fix/$n-x" && fail "$label: a worktree was created"
+    [ ! -e "$tmp/fast/worktrees/$repo-$n" ] || fail "$label: a fast-disk folder was created"
+    [ ! -s "$FAKE/edits" ] || fail "$label: the issue was assigned"
+    [ ! -s "$FAKE/comments" ] || fail "$label: the issue was commented"
+    return 0
+}
+
+git -C "$org/tv-web" worktree add -q -b fix/12-x "$org/.worktrees/tv-web-12/tv-web" origin/main
+reset_fake
+claim tv-web 12 fix/12-x
+code=$?
+check '[ "$code" = 3 ]' "leftover live worktree at the documented path: exit 3"
+grep -q "already has a worktree at $org/.worktrees/tv-web-12/tv-web" "$tmp/out" || fail "leftover live worktree: not reported"
+check '[ -e "$org/.worktrees/tv-web-12/tv-web/.git" ] && [ ! -e "$tmp/fast/worktrees/tv-web-12" ]' "leftover live worktree: it and the fast disk are untouched"
+check '[ ! -s "$FAKE/edits" ] && [ ! -s "$FAKE/comments" ]' "leftover live worktree: the issue is not touched"
+rm -rf "$org/.worktrees/tv-web-12"
+git -C "$org/tv-web" worktree prune
+
+mkdir -p "$org/.worktrees/tv-web-13"
+claim tv-web 13 fix/13-x
+code=$?
+check '[ "$code" = 0 ]' "empty documented folder: the claim goes on"
+check '[ -L "$org/.worktrees/tv-web-13" ] && [ -e "$tmp/fast/worktrees/tv-web-13/tv-web/.git" ]' "empty documented folder: it is replaced by the symlink"
+
+mkdir -p "$org/.worktrees/tv-web-14/tv-web"
+reset_fake
+claim tv-web 14 fix/14-x
+code=$?
+check '[ "$code" = 3 ]' "non-empty documented folder without a worktree: exit 3"
+grep -q "user/worktrees/tv-web-14 holds no worktree" "$tmp/out" || grep -q "tv-web-14 holds no worktree" "$tmp/out" || fail "non-empty documented folder: the path is not named"
+check '[ -d "$org/.worktrees/tv-web-14/tv-web" ]' "non-empty documented folder: nothing was deleted"
+no_claim tv-web 14 "non-empty documented folder"
+
+ln -s "$tmp/fast/worktrees/tv-web-15" "$org/.worktrees/tv-web-15"
+claim tv-web 15 fix/15-x
+code=$?
+check '[ "$code" = 0 ]' "dangling symlink: the claim goes on"
+check '[ -L "$org/.worktrees/tv-web-15" ] && [ -e "$tmp/fast/worktrees/tv-web-15/tv-web/.git" ]' "dangling symlink: it is replaced by the claim's symlink"
+
+mkdir -p "$tmp/fast/worktrees/tv-web-16"
+ln -s "$tmp/fast/worktrees/tv-web-16" "$org/.worktrees/tv-web-16"
+claim tv-web 16 fix/16-x
+code=$?
+check '[ "$code" = 0 ]' "symlink at the claim's own fast folder: the claim goes on"
+check '[ -e "$tmp/fast/worktrees/tv-web-16/tv-web/.git" ]' "symlink at the claim's own fast folder: the worktree is there"
+
+ln -s "$tmp/elsewhere" "$org/.worktrees/tv-web-17"
+reset_fake
+claim tv-web 17 fix/17-x
+code=$?
+check '[ "$code" = 3 ]' "symlink elsewhere: exit 3"
+grep -q "tv-web-17 points at $tmp/elsewhere" "$tmp/out" || fail "symlink elsewhere: the target is not named"
+check '[ -L "$org/.worktrees/tv-web-17" ] && [ -d "$tmp/elsewhere" ]' "symlink elsewhere: it and its target are untouched"
+no_claim tv-web 17 "symlink elsewhere"
+
+# --- a claim made before the setting stays where it is and still merges
+setup
+claim tv-web 18 fix/18-x
+check '[ -e "$org/.worktrees/tv-web-18/tv-web/.git" ]' "old claim: worktree at the documented path"
+mkdir -p "$tmp/fast/worktrees/other-1" && : > "$tmp/fast/worktrees/other-1/keep"
+export VIPTV_FAST_DISK=$tmp/fast
+echo '[{"name":"checks","bucket":"pass"}]' > "$FAKE/checks"
+echo deadbeef > "$FAKE/merged"
+echo fix/18-x > "$FAKE/branch"
+bash "$org/scripts/agents/merge-pr.sh" tv-web 1 > "$tmp/out" 2>&1
+code=$?
+check '[ "$code" = 0 ]' "old claim merge: exit 0"
+check '[ ! -e "$org/.worktrees/tv-web-18" ]' "old claim merge: the documented folder is gone"
+check '[ ! -e "$tmp/fast/worktrees/tv-web-18" ] && [ -e "$tmp/fast/worktrees/other-1/keep" ]' "old claim merge: the fast disk is untouched"
 
 [ "$failures" = 0 ] || { echo "$failures failure(s)" >&2; exit 1; }
 echo "worktree-disk: all checks passed"
