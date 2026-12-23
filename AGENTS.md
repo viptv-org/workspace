@@ -54,8 +54,8 @@ Without `libmpv2`/`patchelf`/`mpv` or `libdbus-1-dev`, `docs/platform-deps.md`
 has the `PKG_CONFIG_PATH` and `-x` recipe for `app` desktop tests.
 
 Heavy builds go through `scripts/agents/heavy.sh`, which shares three build slots
-across every agent on this machine. Each repo's own AGENTS.md has its toolchain
-and test gotchas.
+across every agent on this machine: the gates' release steps first, then first
+come, first served. Each repo's own AGENTS.md has its toolchain and test gotchas.
 
 ## Issues and /work
 

@@ -28,6 +28,7 @@ else
     wt=$(shared_worktree_path gate-backend backend) || exit 2
 fi
 gate_lock backend || exit
+export VIPTV_HEAVY_PRIORITY=1
 release_dev() {
     "$WS_ROOT/scripts/agents/dev-gateway.sh" release "$wt" 8>&- || { echo "DEV HELD ${sha:0:7}: main promoted, dev not updated"; exit 6; }
     exit 0

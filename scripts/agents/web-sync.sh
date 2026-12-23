@@ -71,6 +71,7 @@ printf 'source %q\nKMP_APP=%q\nKMP_STATE=%q\n' "$kmp_config" "$wt" "$state" > "$
 export JAVA_HOME=${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}
 export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-1.98.0}
 export LC_ALL=C
+export VIPTV_HEAVY_PRIORITY=1
 if [ -d "$ORG_ROOT/playback-gateway" ]; then
     export VIPTV_PLAYBACK_GATEWAY=${VIPTV_PLAYBACK_GATEWAY:-$ORG_ROOT/playback-gateway}
 fi

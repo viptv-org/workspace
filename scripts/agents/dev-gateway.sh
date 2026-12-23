@@ -30,6 +30,7 @@ state=${DEV_GATEWAY_STATE:-$HOME/.local/state/viptv-gateway}
 read -ra k8s <<<"${DEV_GATEWAY_K8S:-$here/k8s-dev.sh}"
 read -ra docker <<<"${DEV_GATEWAY_DOCKER:-sudo docker}"
 dry=${GATE_DRY_RUN:-}
+export VIPTV_HEAVY_PRIORITY=1
 
 deployed() { cat "$state/REVISION" 2>/dev/null; }
 short() { if [ -n "$1" ]; then echo "${1:0:7}"; else echo unknown; fi; }

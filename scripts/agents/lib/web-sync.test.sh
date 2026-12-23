@@ -52,11 +52,12 @@ printf '%s\n' "$rev" > "$KMP_STATE/web/REVISION"
 EOF
 cat > "$tmp/bin/heavy" <<'EOF'
 #!/usr/bin/env bash
-echo "heavy $*" >> "$FAKE_LOG"
+echo "heavy priority=${VIPTV_HEAVY_PRIORITY:-none} $*" >> "$FAKE_LOG"
 exec "$@"
 EOF
 chmod +x "$tmp/kmp.sh" "$tmp/bin/heavy"
 
+unset VIPTV_HEAVY_PRIORITY
 export FAKE_LOG=$tmp/build.log WEB_SYNC_APP=$app WEB_SYNC_STATE=$state WEB_SYNC_WORKTREE=$wt \
     WEB_SYNC_KMP=$tmp/kmp.sh WEB_SYNC_KMP_CONFIG=$tmp/config.env WEB_SYNC_HEAVY=$tmp/bin/heavy
 run() { : > "$FAKE_LOG"; out=$(timeout 30 "$script" "$@" 2>&1); code=$?; }
@@ -72,6 +73,7 @@ run
 [ "$(git -C "$wt" rev-parse HEAD 2>/dev/null)" = "$c2" ] ||
     fail "the web worktree is at $(git -C "$wt" rev-parse HEAD 2>/dev/null), expected $c2"
 grep -q "kmp build web app=$wt " "$FAKE_LOG" || fail "kmp.sh did not build from the web worktree: $(cat "$FAKE_LOG")"
+grep -q "^heavy priority=1 " "$FAKE_LOG" || fail "the web build is no release step for heavy.sh: $(cat "$FAKE_LOG")"
 grep -q "app=$app " "$FAKE_LOG" && fail "kmp.sh built from the main app clone: $(cat "$FAKE_LOG")"
 [ "$(main_head)" = "$c3" ] && [ "$(main_branch)" = main ] && [ -z "$(main_status)" ] ||
     fail "web-sync changed the main app clone (head $(main_head), branch $(main_branch))"

@@ -24,7 +24,7 @@ fail() { echo "FAIL: $scene: $*" >&2; sed 's/^/    /' "$tmp/out" >&2; failures=$
 export HOME=$tmp/home GIT_CONFIG_GLOBAL=$tmp/gitconfig GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 export GATE_WORKTREE=$tmp/gate/app GATE_EMULATOR_LOCK=$tmp/emulator.lock GATE_LOCK_ROOT=$tmp/locks GATE_LOG_ROOT=$tmp/logs
 export GATE_CI_POLL=0 GIT_NET_DELAY=0 PUT_OUT=$tmp/ledger STATE=$HOME/.local/state/viptv-kmp APP_REMOTE=$tmp/app.git
-unset GATE_BRANCH GATE_DRY_RUN GATE_CI_WAIT GATE_EARLY_DEV_BUILD
+unset VIPTV_HEAVY_PRIORITY GATE_BRANCH GATE_DRY_RUN GATE_CI_WAIT GATE_EARLY_DEV_BUILD
 org=$tmp/org agents=$tmp/org/scripts/agents
 mkdir -p "$HOME/.local/android-sdk/platform-tools" "$GATE_LOCK_ROOT" "$org/scripts" "$org/.kmp-dev" "$tmp/bin"
 git config --global user.name t
@@ -36,7 +36,7 @@ git init -q "$org"
 cp -r "$here/.." "$agents"
 # Merge trains wait while a process named after the real gate runs.
 mv "$agents/app-batch-gate.sh" "$agents/gate-under-test.sh"
-printf '#!/usr/bin/env bash\nexec "$@"\n' > "$agents/heavy.sh"
+printf '#!/usr/bin/env bash\necho "${VIPTV_HEAVY_PRIORITY:-none}" >> "%s"\nexec "$@"\n' "$tmp/priority" > "$agents/heavy.sh"
 printf '#!/usr/bin/env bash\n' | tee "$agents/lib/prune-targets.sh" "$HOME/.local/android-sdk/platform-tools/adb" "$tmp/bin/gh" > /dev/null
 cat > "$tmp/put-out.sh" <<'SH'
 # put_out <target> <sha>: records it with the commit main was at.
@@ -416,4 +416,6 @@ SH
     ;;
 *) echo "no lane $1" >&2; exit 2 ;;
 esac
+scene="every build is a release step for heavy.sh"
+[ "$(sort -u "$tmp/priority")" = 1 ] || fail "priorities: $(sort "$tmp/priority" | uniq -c)"
 [ "$failures" = 0 ]

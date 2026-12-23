@@ -63,6 +63,7 @@ DEV_BUILDS_STATE=$state
 GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run" GATE_CI_SEEN=
 [ "${GATE_EARLY_DEV_BUILD:-1}" != 0 ] || GATE_CI_SEEN=all
 gate_lock app || exit
+export VIPTV_HEAVY_PRIORITY=1
 [ -n "${GATE_DRY_RUN:-}" ] || { trap 'gate_note idle' EXIT; gate_note choosing; }
 git_net -C "$app" fetch -q origin || exit 2
 if [ -d "$wt" ]; then git -C "$wt" checkout -q --detach "origin/$branch" || exit 2
