@@ -1,0 +1,9 @@
+[Unit]
+Description=Check every 10 minutes for new Windows and Mac installers of app main
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target
