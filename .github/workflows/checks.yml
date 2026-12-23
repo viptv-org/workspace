@@ -25,7 +25,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          for test in scripts/agents/lib/*.test.sh; do
+          for test in scripts/agents/lib/*.test.sh scripts/agents/tests/*.sh; do
               echo "=== $test"
               bash "$test"
           done

@@ -6,6 +6,7 @@ set -euo pipefail
 repo=$1 pr=$2
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
+. "$here/lib/worktree-disk.sh"
 . "$here/lib/gate-run.sh"
 . "$here/lib/gate-ci.sh"
 . "$here/lib/pr-green.sh"
@@ -22,23 +23,14 @@ if [ "$repo/$base" = app/edge ]; then
 fi
 git push -q origin --delete "$branch" 2>/dev/null || true
 wt=$(git worktree list --porcelain | awk -v b="refs/heads/$branch" '/^worktree /{w=$2} $0=="branch " b {print w}')
-case $wt in
-    "$ORG_ROOT"/.worktrees/?*/"$repo"|/tmp/viptv-wt/?*/"$repo")
-        timeout 110 git worktree remove --force "$wt" || true
-        parent=$(dirname "$wt")
-        if [ -n "$(find "$parent" -mindepth 2 -maxdepth 2 -name .git 2>/dev/null)" ]; then
-            echo "left $parent: it holds another worktree" >&2
-        else
-            case ${parent##*/} in
-                "$repo"-*) rm -rf -- "$parent" ;;
-                *) rmdir -- "$parent" 2>/dev/null || true ;;
-            esac
-        fi ;;
-    "$ORG_ROOT"/.worktrees/?*)
-        timeout 110 git worktree remove --force "$wt" || true ;;
-    "") ;;
-    *) echo "left $wt alone: not an agent worktree" >&2; wt= ;;
-esac
+if [ -n "$wt" ]; then
+    rc=0
+    remove_agent_worktree "$repo" "$wt" || rc=$?
+    case $rc in
+        0|2) ;;
+        *) echo "left $wt alone: not an agent worktree" >&2; wt= ;;
+    esac
+fi
 git branch -D "$branch" >/dev/null 2>&1 || true
 git worktree prune
 "$WS_ROOT/scripts/agents/lib/prune-targets.sh" || true

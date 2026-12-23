@@ -17,6 +17,7 @@
 
 # Private developer environment and tooling — never commit
 /.env
+/.local-fast-disk
 /.local-device-testing.md
 /.local-https/
 /.deploy-rollback/
