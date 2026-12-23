@@ -3,7 +3,8 @@
 # the unfinished runs of older edge commits, never those of the merged commit or
 # of the commit the app gate noted, nor of a commit whose iOS run has a runner, and
 # nothing while the gate's commit isn't known. While a gate runs, one more commit
-# keeps its runs: the oldest unfinished one after the gate's that isn't red.
+# keeps its runs: the oldest unfinished one after the gate's that isn't red. Of a
+# commit before the gate's only an iOS run that has a runner goes on.
 # A PR whose full check hasn't passed is not merged.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -85,7 +86,7 @@ merges "the gate tests the merged commit" app edge "$c3" "$c3" "10 11 20 21"
 merges "the gate already tests a newer commit" app edge "$c3" "$c4" "10 11 20 21"
 echo 11 > "$FAKE/on-runner"
 merges "iOS of an older commit has a runner" app edge "$c3" idle "20 21"
-merges "iOS of an older commit has a runner while the gate tests another" app edge "$c3" "$c2" ""
+merges "iOS of an older commit has a runner while the gate tests another" app edge "$c3" "$c2" "10"
 echo 20 > "$FAKE/on-runner"
 merges "another workflow having a runner spares nothing" app edge "$c3" idle "10 11 20 21"
 echo unreadable > "$FAKE/on-runner"
@@ -115,7 +116,12 @@ rm "$FAKE/note-moves"
 echo 31 > "$FAKE/on-runner"
 merges "a Mac runs iOS for one between them: that one is the third" app edge "$c4" "$c1" "20 21"
 echo 11 > "$FAKE/on-runner"
-merges "a Mac runs iOS for one before the gate's: that one is the third" app edge "$c4" "$c2" "30 31"
+merges "a Mac runs iOS for one before the gate's: the later one is still spared" app edge "$c4" "$c2" "10"
+echo 30 > "$FAKE/red"
+merges "the same, the later one is red" app edge "$c4" "$c2" "10 30 31"
+rm "$FAKE/red"
+echo unreadable > "$FAKE/on-runner"
+merges "GitHub does not say whether iOS has a runner while a gate runs" app edge "$c4" "$c2" "10"
 rm "$FAKE/on-runner"
 merges "the gate is choosing" app edge "$c3" choosing ""
 merges "no gate ever noted a commit" app edge "$c3" - ""

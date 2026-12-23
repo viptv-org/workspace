@@ -266,22 +266,25 @@ gate_ci_end_replaced() {
     while IFS=$'\t' read -r id sha name url; do
         [ -n "$id" ] || continue
         case $kept in *"$sha"*) continue ;; esac
-        gate_ci_end_run "$slug" "$id" "$name" || { [ "$name" != "${GATE_CI_SCARCE:-}" ] || kept="$kept $sha"; continue; }
+        gate_ci_end_run "$slug" "$id" "$name" || {
+            [ "$name" != "${GATE_CI_SCARCE:-}" ] || git -C "$4" merge-base --is-ancestor "$sha" "${GATE_CI_PASSED:-}" 2>/dev/null || kept="$kept $sha"
+            continue
+        }
         echo "gate $branch: ended replaced $name run for ${sha:0:7} ($url)"
     done <<< "$(gate_ci_unfinished "$@")"
 }
 
 # gate_ci_spared <gate's commit> <slug> <branch> <merged sha> <clone> <workflow>...:
 # prints the commit that keeps its runs next to the gate's and the merged one: the
-# oldest between them that is unfinished and not red. Prints none when some commit's
-# scarce run has a runner, because that commit keeps its runs already.
+# oldest between them that is unfinished and not red. Prints none when the scarce run
+# of a commit between them has a runner, because that commit keeps its runs already.
 gate_ci_spared() {
     local noted=$1 slug=$2 merged=$4 clone=$5 workflow=$6 runs id sha name url
     local GATE_CI GATE_CI_URL GATE_CI_SCARCE_STATE GATE_CI_SCARCE_RUN
     shift
     runs=$(gate_ci_unfinished "$@")
     while IFS=$'\t' read -r id sha name url; do
-        [ "$name" = "${GATE_CI_SCARCE:-}" ] && [ "$sha" != "$noted" ] || continue
+        [ "$name" = "${GATE_CI_SCARCE:-}" ] && ! git -C "$clone" merge-base --is-ancestor "$sha" "$noted" 2>/dev/null || continue
         gate_ci_no_runner "$slug" "$id" || return 0
     done <<< "$runs"
     for sha in $(git -C "$clone" rev-list --first-parent --reverse "$noted..$merged" 2>/dev/null); do
@@ -296,6 +299,8 @@ gate_ci_spared() {
 # a merge, ends the runs of the commits before it, except the one the repo's gate
 # tests, those whose scarce run has a runner, and gate_ci_spared's: merges faster
 # than the checks then still leave a running gate a newer green commit to move to.
+# The gate can't go back to a commit before its own, so of such a commit only a
+# scarce run that has a runner goes on.
 # Ends nothing while the gate's commit isn't known or when it changes meanwhile.
 gate_ci_end_older() {
     local noted spared=
@@ -306,7 +311,7 @@ gate_ci_end_older() {
         *) spared=$(gate_ci_spared "$noted" "$@") ;;
     esac
     [ "$(gate_noted "${1#*/}")" = "$noted" ] || return 0
-    GATE_CI_KEEP="$noted $spared" gate_ci_end_replaced "$@"
+    GATE_CI_KEEP="$noted $spared" GATE_CI_PASSED=$noted gate_ci_end_replaced "$@"
 }
 
 gate_ci_target() { :; }

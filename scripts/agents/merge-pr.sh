@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Merge a /work PR and clean up its worktree and branches only once GitHub confirms the merge.
 # An app merge into edge ends the CI runs of older edge commits, except the one the app gate tests
-# and any whose iOS run already has a macOS runner. If none has one, the oldest unfinished commit
-# after the gate's that isn't red keeps its runs too, so the gate gets a newer green commit.
+# and any whose iOS run already has a macOS runner; before the gate's commit only that iOS run goes on.
+# If no commit after the gate's has such a runner, the oldest unfinished one that isn't red keeps its
+# runs too, so the gate gets a newer green commit.
 # Usage: scripts/agents/merge-pr.sh <repo> <pr>
 set -euo pipefail
 repo=$1 pr=$2
