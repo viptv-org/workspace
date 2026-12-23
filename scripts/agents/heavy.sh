@@ -18,6 +18,8 @@
 # .rs and Cargo.toml files: cargo's fingerprints ignore the worktree path.
 # With a fast disk configured (lib/worktree-disk.sh), the command gets TMPDIR on
 # it and JVMs get java.io.tmpdir there, which ignores TMPDIR.
+# The command gets VIPTV_PLAYBACK_GATEWAY=<org root>/playback-gateway when that
+# clone exists: app builds need it and can't find it from a fast-disk worktree.
 # Usage: scripts/agents/heavy.sh ./gradlew --max-workers=1 :composeApp:desktopTest
 set -u
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -31,6 +33,9 @@ if disk=$(fast_disk); then
         *-Djava.io.tmpdir=*) ;;
         *) export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Djava.io.tmpdir=$TMPDIR" ;;
     esac
+fi
+if [ -z "${VIPTV_PLAYBACK_GATEWAY:-}" ] && [ -e "$ORG_ROOT/playback-gateway/.git" ]; then
+    export VIPTV_PLAYBACK_GATEWAY=$ORG_ROOT/playback-gateway
 fi
 dir=${VIPTV_HEAVY_LOCK_DIR:-/tmp}
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(cat "$dir/viptv-cargo-jobs" 2>/dev/null || echo 8)}
