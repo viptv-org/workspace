@@ -42,6 +42,9 @@ suite.
 - Run only the test classes that cover what you changed, through
   `<workspace>/scripts/agents/heavy.sh <command>`. Never run the full app
   `desktopTest` suite locally.
+- An app branch that adds or changes tests also runs the repo-wide rule tests in
+  its last run before a push: `--tests '*ScanTest' --tests '*GuardTest'`, and
+  `python3 -m unittest discover -s scripts/ci/tests`.
 - Before you push, the change compiles, test sources included: app
   `:composeApp:compileTestKotlinDesktop` (a targeted `--tests` run compiles
   them); backend and core `cargo test --no-run` for the touched crate. Wait for
