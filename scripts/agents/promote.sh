@@ -7,8 +7,9 @@ set -euo pipefail
 repo=$1 sha=$2 tag=${3:-}
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
+. "$here/lib/git-net.sh"
 cd "$ORG_ROOT/$repo"
-git fetch -q origin
+git_net fetch -q origin
 old=$(git rev-parse origin/main)
 target=$(git rev-parse "$sha^{commit}")
 git merge-base --is-ancestor "$old" "$target" || { echo "main ($old) is not an ancestor of $sha; refusing" >&2; exit 1; }
@@ -81,7 +82,7 @@ close_issues() (
 if [ "$old" = "$target" ]; then
     echo "main already at $sha"
 else
-    git push -q origin "$target:refs/heads/main"
+    git_push origin "$target:refs/heads/main"
     echo "promoted $repo main ${old:0:7} -> ${target:0:7}"
 fi
 close_issues "$repo" "$target" "$tag" || true

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Merge a /work PR and clean up its worktree and branches only once GitHub confirms the merge.
-# An app merge into edge ends the CI runs of older edge commits, except the one the app gate tests.
+# An app merge into edge ends the CI runs of older edge commits, except the one the app gate tests
+# and any whose iOS run already has a macOS runner.
 # Usage: scripts/agents/merge-pr.sh <repo> <pr>
 set -euo pipefail
 repo=$1 pr=$2
@@ -19,9 +20,9 @@ echo "merged $repo#$pr ($method)"
 repo_dir=$ORG_ROOT/$repo; [ "$repo" = workspace ] && repo_dir=$WS_ROOT
 cd "$repo_dir"
 if [ "$repo/$base" = app/edge ]; then
-    git fetch -q origin && gate_ci_end_older viptv-org/app edge "${merged#* }" "$repo_dir" "app checks" "iOS simulator" || true
+    git_net fetch -q origin && GATE_CI_SCARCE="iOS simulator" gate_ci_end_older viptv-org/app edge "${merged#* }" "$repo_dir" "app checks" "iOS simulator" || true
 fi
-git push -q origin --delete "$branch" 2>/dev/null || true
+git_net push -q origin --delete "$branch" 2>/dev/null || true
 wt=$(git worktree list --porcelain | awk -v b="refs/heads/$branch" '/^worktree /{w=$2} $0=="branch " b {print w}')
 if [ -n "$wt" ]; then
     rc=0

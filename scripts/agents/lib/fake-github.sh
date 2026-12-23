@@ -13,7 +13,8 @@
 #   while its job was queued), stopped (cancelled on its runner), overran (GitHub
 #   stopped it at its time limit), none.
 #
-# $FAKE_GITHUB/reruns lists the runs that were re-queued.
+# $FAKE_GITHUB/reruns lists the runs that were re-queued, $FAKE_GITHUB/ended those
+# that were force-cancelled. Every commit's runs are pushes to edge.
 # $FAKE_GITHUB/at-<n>, when executable, runs before the n-th lookup of a commit's
 # runs, so a test can change the answers while a gate waits.
 
@@ -31,7 +32,8 @@ actions/runs\?head_sha=*)
     n=$(( $(cat "$FAKE_GITHUB/lookups" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE_GITHUB/lookups"
     [ ! -x "$FAKE_GITHUB/at-$n" ] || "$FAKE_GITHUB/at-$n"
     sha=${url#*head_sha=}; answer "$FAKE_GITHUB/runs-${sha%%&*}" "$4" ;;
-actions/runs\?branch=*) echo '{"workflow_runs":[]}' | jq -r "$4" ;;
+actions/runs\?branch=*) cat "$FAKE_GITHUB"/runs-* 2>/dev/null | jq -s '{workflow_runs: map(.workflow_runs[])}' | jq -r "$4" ;;
+actions/runs/*/force-cancel) id=${url#actions/runs/}; echo "${id%%/*}" >> "$FAKE_GITHUB/ended" ;;
 actions/runs/*/jobs\?filter=all*) id=${url#actions/runs/}; answer "$FAKE_GITHUB/jobs-${id%%/*}" "$4" ;;
 actions/runs/*/jobs\?filter=latest*)
     id=${url#actions/runs/}; id=${id%%/*}
@@ -46,8 +48,8 @@ SH
 }
 
 _fake_run() {
-    jq -nc --argjson id "$1" --arg name "$2" --argjson attempt "$3" --arg status "$4" --arg conclusion "$5" \
-        '{id: $id, name: $name, event: "push", run_attempt: $attempt, status: $status,
+    jq -nc --argjson id "$1" --arg name "$2" --argjson attempt "$3" --arg status "$4" --arg conclusion "$5" --arg sha "$6" \
+        '{id: $id, name: $name, event: "push", head_branch: "edge", head_sha: $sha, run_attempt: $attempt, status: $status,
           conclusion: (if $conclusion == "-" then null else $conclusion end), html_url: "https://ci/runs/\($id)"}'
 }
 
@@ -80,7 +82,7 @@ fake_checks() {
         _fake_job "${id}04" 1 $wait 'wait for the iOS simulator run'
         [ -z "$summary" ] || _fake_job "${id}05" 1 $summary 'app checks'
     } | _fake_jobs "$id"
-    run=$(_fake_run "$id" 'app checks' 1 "$status" "$conclusion")
+    run=$(_fake_run "$id" 'app checks' 1 "$status" "$conclusion" "$sha")
 
     local attempt=1 first='' last='queued - 0'
     status=queued conclusion=-
@@ -110,6 +112,6 @@ fake_checks() {
         [ -z "$last" ] || _fake_job "${ios_id}0$attempt" "$attempt" $last "$sim"
         [ -z "$last" ] || _fake_job "${ios_id}09" "$attempt" completed skipped 0 'end replaced simulator runs'
     } | _fake_jobs "$ios_id"
-    { echo "$run"; _fake_run "$ios_id" 'iOS simulator' "$attempt" "$status" "$conclusion"; } |
+    { echo "$run"; _fake_run "$ios_id" 'iOS simulator' "$attempt" "$status" "$conclusion" "$sha"; } |
         jq -s '{workflow_runs: .}' > "$FAKE_GITHUB/runs-$sha"
 }

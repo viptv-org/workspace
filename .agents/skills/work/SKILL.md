@@ -136,7 +136,7 @@ When a subagent reports:
    one that a person cancelled needs `gh run rerun`.
    A merge into `app`'s `edge` also ends the unfinished `app checks` and `iOS
    simulator` runs of older `edge` commits, except those of the commit a running
-   app gate tests.
+   app gate tests and of a commit whose iOS run already has a Mac.
    `playback-gateway` has no CI: merge on the agent's full-suite evidence. In
    `app` and `backend` the PR targets `edge`; elsewhere `main`. If it isn't
    `MERGEABLE`, have the agent merge its base branch and resolve the
@@ -158,12 +158,16 @@ sooner:
   moves the gate to a newer `edge` commit that contains it and waits for its
   run, at most twice; otherwise a SHA with no result runs the suite locally.
   Replaced `app checks` and `iOS simulator` runs of `edge` are ended unless the
-  gate waits for them. `GATE_DRY_RUN=1` prints the SHA and the CI verdict;
+  gate waits for them or the commit's iOS run already has a Mac.
+  `GATE_DRY_RUN=1` prints the SHA and the CI verdict;
 - `app`, iOS without a macOS runner: when every other check of the commit is
   green and its iOS run never started, the gate logs `iOS still pending`, puts
   out the dev builds (TV emulator, Android and desktop feeds, web) and goes on
   waiting, re-queueing that run whenever GitHub gives up on it; the tag and `main`
-  move only once iOS passed too. `app checks` on `edge` shows red until then. iOS red
+  move only once iOS passed too. While no Mac picks that run up, a newer `edge` commit
+  whose other checks are green takes over (`moved to <sha>`): its dev builds go out,
+  the gate waits for its iOS instead, and the merge trains it contains start no gate
+  of their own. `app checks` on `edge` shows red until iOS passed. iOS red
   after the dev builds is a `RED` line naming where they stay: `main` keeps its place
   and the next gate covers the fix. `exit 5` with `no verdict yet` means only the iOS
   result was missing when the time was up (no runner, still running, or cancelled):
@@ -178,6 +182,8 @@ sooner:
   `scripts/agents/backend-batch-gate.sh` promotes on a green check; its local
   fallback runs the engine sync check, the full suite and the `live-runtime`
   compile in its own worktree;
+- Git connections that drop are tried again (`lib/git-net.sh`); a rejected push fails
+  at once;
 - each run writes its logs to its own `/tmp/viptv-gate-logs/<repo>/<time>-<sha>/`
   directory and prints it as `logs <dir>`: tail that, and quote from it. One gate
   per repo runs at a time; an overlapping run refuses with `exit 4` and names the

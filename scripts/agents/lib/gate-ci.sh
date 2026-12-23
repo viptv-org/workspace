@@ -17,7 +17,8 @@
 # of the branch for the named workflows that a newer commit replaced are
 # force-cancelled, but never the run for the commit being waited for.
 # gate_ci_target <choosing|sha> is called around every move, for a gate that
-# notes its commit (lib/gate-run.sh).
+# notes its commit, and gate_ci_covered <epoch> after it: merges that were on the
+# branch by then are in the commit moved to (both lib/gate-run.sh).
 # Pull-request runs never count:
 # they test a merge commit, not the SHA. GATE_GH replaces the gh command; the
 # test is lib/gate-ci.test.sh.
@@ -35,6 +36,17 @@
 # A scarce run that lost its place in the queue is re-queued, except in a dry run
 # (GATE_DRY_RUN). GATE_CI_SCARCE_STATE and GATE_CI_SCARCE_RUN then hold what
 # gate_ci_scarce_left found, for the gate's message.
+#
+# While the commit in GATE_CI_SEEN still has no runner, gate_ci_follow moves on to
+# a newer commit of the branch that contains it and whose every other job is green.
+# It prefers one whose scarce run passed, then one whose run has a runner, then the
+# newest, and reports it as waiting unless its scarce run passed. A newer commit
+# that is red, unfinished or has no scarce run to wait for changes nothing. These
+# moves don't count towards GATE_CI_MOVES. A scarce run that has a runner is never
+# given up: its commit is kept, and neither that run nor the commit's other runs
+# are force-cancelled.
+
+. "$(dirname -- "${BASH_SOURCE[0]}")/git-net.sh"
 
 gate_ci_poll() {
     local slug=$1 workflow=$2 sha=$3 runs
@@ -135,27 +147,46 @@ gate_ci_weigh_scarce() {
         *:waiting)
             if [ -z "$seen" ]; then GATE_CI=waiting
             elif [ "$GATE_CI" = failure ]; then GATE_CI=starved; fi ;;
+        *:running)
+            if [ -z "$seen" ] && [ "${GATE_CI_NEXT:-}" = "$3" ]; then GATE_CI=waiting
+            elif [ "$GATE_CI" = failure ]; then GATE_CI=starved; fi ;;
         pending:broken) GATE_CI=failure ;;
         failure:unreadable) GATE_CI=pending ;;
         failure:success) GATE_CI=success ;;
-        failure:evicted|failure:running|failure:cancelled|failure:none) GATE_CI=starved ;;
+        failure:evicted|failure:cancelled|failure:none) GATE_CI=starved ;;
     esac
 }
 
-gate_ci() {
-    local slug=$1 workflow=$2 sha=$3 clone=$4 committed deadline result
+gate_ci_read() {
+    local slug=$1 workflow=$2 sha=$3 clone=$4 committed result
     committed=$(git -C "$clone" log -1 --format=%ct "$sha" 2>/dev/null || echo 0)
+    result=$(gate_ci_poll "$slug" "$workflow" "$sha")
+    GATE_CI_SCARCE_STATE= GATE_CI_SCARCE_RUN=
+    GATE_CI=${result%% *}
+    GATE_CI_URL=${result#* }
+    if [ "$GATE_CI" = none ] && [ $(( $(date +%s) - committed )) -lt "${GATE_CI_APPEAR:-600}" ]; then
+        GATE_CI=pending
+    fi
+    case $GATE_CI in pending|failure) gate_ci_weigh_scarce "$slug" "$workflow" "$sha" ;; esac
+}
+
+# gate_ci <slug> <workflow> <sha> <clone> [<branch>]: with a branch it can also end
+# as overtaken, with the commit that takes over in GATE_CI_NEXT.
+gate_ci() {
+    local slug=$1 workflow=$2 sha=$3 clone=$4 branch=${5:-} deadline
     deadline=$(( $(date +%s) + ${GATE_CI_WAIT:-3600} ))
     while :; do
-        result=$(gate_ci_poll "$slug" "$workflow" "$sha")
-        GATE_CI_SCARCE_STATE= GATE_CI_SCARCE_RUN=
-        GATE_CI=${result%% *}
-        GATE_CI_URL=${result#* }
-        if [ "$GATE_CI" = none ] && [ $(( $(date +%s) - committed )) -lt "${GATE_CI_APPEAR:-600}" ]; then
-            GATE_CI=pending
-        fi
-        case $GATE_CI in pending|failure) gate_ci_weigh_scarce "$slug" "$workflow" "$sha" ;; esac
+        gate_ci_read "$slug" "$workflow" "$sha" "$clone"
         case $GATE_CI:$GATE_CI_SCARCE_STATE in pending:*|starved:waiting|starved:running) ;; *) break ;; esac
+        if [ -n "$branch" ] && [ "${GATE_CI_SEEN:-}" = "$sha" ] && [ "$GATE_CI_SCARCE_STATE" = waiting ]; then
+            gate_ci_target choosing
+            if gate_ci_next "$slug" "$branch" "$sha" "$clone" "$workflow" &&
+                gate_ci_end_run "$slug" "$GATE_CI_SCARCE_RUN" "$GATE_CI_SCARCE"; then
+                GATE_CI=overtaken
+                break
+            fi
+            gate_ci_target "$sha"
+        fi
         [ "$(date +%s)" -lt "$deadline" ] || break
         sleep "${GATE_CI_POLL:-60}"
     done
@@ -164,20 +195,58 @@ gate_ci() {
 
 gate_ci_newer() {
     local clone=$1 branch=$2 sha=$3 newer
-    git -C "$clone" fetch -q origin 2>/dev/null || return 1
+    git_net -C "$clone" fetch -q origin 2>/dev/null || return 1
     newer=$(git -C "$clone" rev-parse -q --verify "origin/$branch" 2>/dev/null) || return 1
     [ "$newer" != "$sha" ] || return 1
     git -C "$clone" merge-base --is-ancestor "$sha" "$newer" 2>/dev/null || return 1
     printf '%s\n' "$newer"
 }
 
+# gate_ci_next <slug> <branch> <sha> <clone> <workflow>: sets GATE_CI_NEXT to the
+# commit that takes over from <sha>, and GATE_CI_NEXT_COVERS to the time up to which
+# the branch's merges are in it. Fails when there is none.
+gate_ci_next() {
+    local slug=$1 branch=$2 sha=$3 clone=$4 workflow=$5 commit rank best=0 covers
+    local GATE_CI GATE_CI_URL GATE_CI_SCARCE_STATE GATE_CI_SCARCE_RUN
+    GATE_CI_NEXT=
+    covers=$(date +%s.%N)
+    gate_ci_newer "$clone" "$branch" "$sha" >/dev/null || return 1
+    for commit in $(git -C "$clone" rev-list --first-parent "$sha..origin/$branch"); do
+        git -C "$clone" merge-base --is-ancestor "$sha" "$commit" 2>/dev/null || continue
+        GATE_DRY_RUN=1 gate_ci_read "$slug" "$workflow" "$commit" "$clone"
+        case $GATE_CI:$GATE_CI_SCARCE_STATE in
+            success:*|pending:success) rank=3 ;;
+            *:running) rank=2 ;;
+            waiting:*) rank=1 ;;
+            *) rank=0 ;;
+        esac
+        if [ "$rank" -gt "$best" ]; then
+            best=$rank GATE_CI_NEXT=$commit GATE_CI_NEXT_COVERS=$covers
+        fi
+        covers=$(git -C "$clone" log -1 --format=%ct "$commit")
+    done
+    [ -n "$GATE_CI_NEXT" ]
+}
+
+# gate_ci_end_run <slug> <run id> <its workflow>: force-cancels the run. Refuses a
+# scarce run that has a runner, or when GitHub doesn't say whether it has one.
+gate_ci_end_run() {
+    local ran
+    if [ "$3" = "${GATE_CI_SCARCE:-}" ]; then
+        ran=$(${GATE_GH:-gh} api "repos/$1/actions/runs/$2/jobs?filter=latest&per_page=100" \
+            --jq '[.jobs[] | select((.runner_id // 0) > 0 or ((.steps // []) | length) > 0)] | length') || return 1
+        [ "$ran" = 0 ] || return 1
+    fi
+    ${GATE_GH:-gh} api "repos/$1/actions/runs/$2/force-cancel" -X POST >/dev/null 2>&1
+}
+
 gate_ci_end_replaced() {
-    local slug=$1 branch=$2 tested=$3 clone=$4 runs id sha name url wanted w branchjq
+    local slug=$1 branch=$2 tested=$3 clone=$4 runs id sha name url wanted w branchjq kept=
     shift 4
     [ $# -gt 0 ] || return 0
     branchjq=${branch//\"/\\\"}
     runs=$(${GATE_GH:-gh} api "repos/$slug/actions/runs?branch=$branch&event=push&per_page=100" \
-        --jq ".workflow_runs[] | select(.status != \"completed\" and .event == \"push\" and .head_branch == \"$branchjq\") | \"\(.id)\t\(.head_sha)\t\(.name)\t\(.html_url)\"") || return 0
+        --jq "[.workflow_runs[] | select(.status != \"completed\" and .event == \"push\" and .head_branch == \"$branchjq\")] | sort_by(.name != \"${GATE_CI_SCARCE:-}\") | .[] | \"\(.id)\t\(.head_sha)\t\(.name)\t\(.html_url)\"") || return 0
     while IFS=$'\t' read -r id sha name url; do
         [ -n "$id" ] || continue
         [ "$sha" != "$tested" ] && [ "$sha" != "${GATE_CI_KEEP:-}" ] || continue
@@ -187,14 +256,16 @@ gate_ci_end_replaced() {
         done
         [ -n "$wanted" ] || continue
         git -C "$clone" merge-base --is-ancestor "$sha" "$tested" 2>/dev/null || continue
-        ${GATE_GH:-gh} api "repos/$slug/actions/runs/$id/force-cancel" -X POST >/dev/null 2>&1 || continue
+        case $kept in *"$sha"*) continue ;; esac
+        gate_ci_end_run "$slug" "$id" "$name" || { [ "$name" != "${GATE_CI_SCARCE:-}" ] || kept="$kept $sha"; continue; }
         echo "gate $branch: ended replaced $name run for ${sha:0:7} ($url)"
     done <<< "$runs"
 }
 
 # gate_ci_end_older <owner/repo> <branch> <merged sha> <clone> <workflow>...: after
 # a merge, ends the runs of the commits before it, except the one the repo's gate
-# tests. Ends nothing while that commit isn't known.
+# tests and those whose scarce run has a runner. Ends nothing while the gate's
+# commit isn't known.
 gate_ci_end_older() {
     local noted
     noted=$(gate_noted "${1#*/}")
@@ -203,29 +274,39 @@ gate_ci_end_older() {
 }
 
 gate_ci_target() { :; }
+gate_ci_covered() { :; }
 
 gate_ci_checkout() {
     git -C "$1" checkout -q --detach "$3"
 }
 
 gate_ci_follow() {
-    local slug=$1 branch=$2 sha=$3 clone=$4 workflow moves=0 limit=${GATE_CI_MOVES:-2} old newer
+    local slug=$1 branch=$2 sha=$3 clone=$4 workflow moves=0 limit=${GATE_CI_MOVES:-2} old newer covers why
     shift 4
     workflow=$1
     shift
     gate_ci_end_replaced "$slug" "$branch" "$sha" "$clone" "$workflow" "$@"
     while :; do
-        gate_ci "$slug" "$workflow" "$sha" "$clone"
-        [ "$GATE_CI" = cancelled ] || break
-        [ "$moves" -lt "$limit" ] || break
-        gate_ci_target choosing
-        newer=$(gate_ci_newer "$clone" "$branch" "$sha") || { gate_ci_target "$sha"; break; }
+        gate_ci "$slug" "$workflow" "$sha" "$clone" "$branch"
+        case $GATE_CI in
+            overtaken)
+                newer=$GATE_CI_NEXT covers=$GATE_CI_NEXT_COVERS
+                why="$GATE_CI_SCARCE has no runner for ${sha:0:7}; moved to ${newer:0:7}, whose other checks are green" ;;
+            cancelled)
+                [ "$moves" -lt "$limit" ] || break
+                gate_ci_target choosing
+                covers=$(date +%s.%N)
+                newer=$(gate_ci_newer "$clone" "$branch" "$sha") || { gate_ci_target "$sha"; break; }
+                why="$workflow run for ${sha:0:7} was cancelled on CI; moved to ${newer:0:7}"
+                moves=$((moves + 1)) ;;
+            *) break ;;
+        esac
         old=$sha
         gate_ci_checkout "$clone" "$old" "$newer" || return 2
-        echo "gate $branch: $workflow run for ${old:0:7} was cancelled on CI; moved to ${newer:0:7}"
+        echo "gate $branch: $why"
         sha=$newer
         gate_ci_target "$sha"
-        moves=$((moves + 1))
+        gate_ci_covered "$covers"
         gate_ci_end_replaced "$slug" "$branch" "$sha" "$clone" "$workflow" "$@"
     done
     case $GATE_CI in

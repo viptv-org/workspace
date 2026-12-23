@@ -376,6 +376,84 @@ echo "a run that lacks a runner is told apart:"
     exit $bad
 ) || fail "runner states"
 
+echo "a newer commit takes over from one that waits for a runner:"
+(
+    . "$here/fake-github.sh"
+    export GATE_CI_POLL=0 GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run"
+    bad=0
+    # held <what> <c1> <c2> <c3> <verdict> <commit> <ended runs> <re-queued runs>
+    # c1, whose dev builds are out, is held and edge is at c3. A commit is written as
+    # <app checks>+<ios>; its runs are 10 and 11, 20 and 21, 30 and 31.
+    held() {
+        local what=$1 want="$5 $6 ended=$7 requeued=$8" got n=0 commit
+        fake_github "$tmp/github-held"
+        for commit in "$2" "$3" "$4"; do
+            n=$((n + 1))
+            fake_checks "$(eval echo "\$c$n")" "${n}0" "${commit%+*}" "${commit#*+}"
+        done
+        [ -z "${AT:-}" ] || { printf '#!/usr/bin/env bash\n. %q\n%s\n' "$here/fake-github.sh" "${AT#*:}" > "$FAKE_GITHUB/at-${AT%%:*}"; chmod +x "$FAKE_GITHUB/at-${AT%%:*}"; }
+        git --git-dir="$tmp/remote.git" update-ref refs/heads/edge "${EDGE:-$c3}"
+        git -C "$tmp/clone-held" checkout -q --detach "$c1"
+        got=$(GATE_CI_WAIT=${WAIT:-0} GATE_CI_SEEN=${SEEN-$c1} timeout 30 bash -c '. "$1/gate-ci.sh"; gate_ci_follow owner/app edge "$2" "$3" "app checks" "iOS simulator" >&2; echo "$GATE_CI $GATE_CI_SHA"' \
+            _ "$here" "$c1" "$tmp/clone-held" 2> "$tmp/held.log")
+        [ "$(git -C "$tmp/clone-held" rev-parse HEAD)" = "${got#* }" ] || { echo "FAIL: $what: the worktree is not at the gated commit" >&2; bad=1; }
+        for n in 1 2 3; do got=${got/$(eval echo "\$c$n")/c$n}; done
+        got="$got ended=$(sort -un "$FAKE_GITHUB/ended" 2>/dev/null | paste -sd,) requeued=$(paste -sd, "$FAKE_GITHUB/reruns" 2>/dev/null)"
+        echo "  $what: $got"
+        [ "$got" = "$want" ] || { echo "FAIL: $what: expected $want" >&2; sed 's/^/    /' "$tmp/held.log" >&2; bad=1; }
+    }
+    git --git-dir="$tmp/remote.git" update-ref refs/heads/edge "$c3"
+    git clone -q "$tmp/remote.git" "$tmp/clone-held"
+    gone=cancelled+withdrawn
+
+    held "its other checks are green"        no-ios+queued  $gone no-ios+queued   waiting c3 11 ""
+    held "only the iOS wait is unfinished"   ios-left+queued $gone ios-left+behind waiting c3 10,11 ""
+    held "its iOS run lost its place"        no-ios+queued  no-ios+lost no-ios+lost waiting c3 11 31
+    held "its iOS run already has a runner"  no-ios+queued  $gone no-ios+running  waiting c3 11 ""
+    held "everything is green"               no-ios+queued  $gone green+green     success c3 11 ""
+    held "it is still running"               no-ios+queued  $gone job-left+behind starved c1 "" ""
+    for red in job-red+queued no-ios-red+queued red+green no-ios+red cancelled+withdrawn; do
+        held "it is $red"                    no-ios+queued  $gone "$red"          starved c1 "" ""
+    done
+    for ios in withdrawn stopped none; do
+        held "its iOS run is $ios"           no-ios+queued  $gone "no-ios+$ios"   starved c1 "" ""
+    done
+    held "the newest still runs, the one before is ready" no-ios+queued no-ios+queued job-left+behind waiting c2 11 ""
+    held "a runner beats a newer commit without one" no-ios+queued no-ios+running no-ios+behind waiting c2 11 ""
+    held "a passed iOS run beats one that runs" no-ios+queued green+green no-ios+running success c2 11 ""
+    held "the held commit's iOS run has a runner" no-ios+running $gone green+green starved c1 "" ""
+    held "the held commit's iOS run passed"  no-ios+green   $gone green+green     success c1 "" ""
+    AT="3:fake_checks $c1 10 no-ios running" \
+        held "a Mac picks up the held commit while the newer one is weighed" no-ios+queued $gone no-ios+queued starved c1 "" ""
+    AT="6:fake_checks $c1 10 no-ios green" WAIT=30 \
+        held "a red newer commit does not end the wait" no-ios+queued $gone job-red+queued success c1 "" ""
+    side=$(git -C "$tmp/seed" -c user.name=t -c user.email=t@t commit-tree -m side "$c1^{tree}")
+    git -C "$tmp/seed" push -q "$tmp/remote.git" "$side:refs/heads/side"
+    c2=$side EDGE=$side held "edge no longer contains the held commit" no-ios+queued green+green green+green starved c1 "" ""
+    SEEN= held "its own dev builds are not out yet" no-ios+queued $gone green+green waiting c1 "" ""
+    SEEN=all held "early dev builds are off" no-ios+queued $gone green+green starved c1 "" ""
+
+    echo "a run that has a runner is not ended:"
+    # ends <what> <c1> <c2> <ended runs>: the runs of c1 and c2 end for c3.
+    ends() {
+        local got
+        fake_github "$tmp/github-ends"
+        fake_checks "$c1" 10 "${2%+*}" "${2#*+}"
+        fake_checks "$c2" 20 "${3%+*}" "${3#*+}"
+        fake_checks "$c3" 30 job-left behind
+        [ -z "${LOSE:-}" ] || rm "$FAKE_GITHUB/$LOSE"
+        bash -c '. "$1/gate-ci.sh"; gate_ci_end_replaced owner/app edge "$2" "$3" "app checks" "iOS simulator"' _ "$here" "$c3" "$tmp/seed" > /dev/null 2>&1
+        got=$(sort -n "$FAKE_GITHUB/ended" 2>/dev/null | paste -sd,)
+        echo "  $1: ended ${got:-nothing}"
+        [ "$got" = "$4" ] || { echo "FAIL: $1: expected $4" >&2; bad=1; }
+    }
+    ends "nobody has a runner"               ios-left+queued  job-left+behind 10,11,20,21
+    ends "the oldest iOS run has a runner"   ios-left+running job-left+behind 20,21
+    ends "another one is queued after a failure" no-ios+red-requeued job-left+behind 11,20,21
+    LOSE=jobs-11 ends "GitHub does not list its jobs" ios-left+queued job-left+behind 20,21
+    exit $bad
+) || fail "taking over"
+
 echo "every gate asks CI first:"
 for gate in "$here"/../*-batch-gate.sh; do
     grep -q 'lib/gate-ci.sh' "$gate" || fail "$(basename "$gate") does not source lib/gate-ci.sh"

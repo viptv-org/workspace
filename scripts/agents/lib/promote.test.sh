@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs promote.sh in a scratch org against a fake gh: the promoted PRs come from
 # GitHub's merged list, including carried-in and direct-to-main PRs, reopened
-# issues stay open, Refs-only PRs close nothing, and GitHub failures are retried.
+# issues stay open, Refs-only PRs close nothing, and GitHub failures and dropped
+# Git connections are retried.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -10,7 +11,7 @@ failures=0
 fail() { echo "FAIL: $*" >&2; sed 's/^/    /' "$tmp/out" >&2; failures=$((failures + 1)); }
 
 export HOME=$tmp/home GIT_CONFIG_GLOBAL=$tmp/gitconfig GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
-export FAKE=$tmp/fake PROMOTE_RETRY_DELAY=0
+export FAKE=$tmp/fake PROMOTE_RETRY_DELAY=0 GIT_NET_DELAY=0
 org=$tmp/org
 mkdir -p "$HOME" "$FAKE" "$org/scripts" "$tmp/bin"
 git config --global user.name t
@@ -75,6 +76,8 @@ case "$1 $2" in
 esac
 SH
 chmod +x "$tmp/bin/gh" "$org/scripts/agents"/*.sh "$org/scripts/agents/lib"/*.sh
+. "$here/fake-git.sh"
+fake_git "$tmp/bin"
 export PATH=$tmp/bin:$PATH
 
 gitx() { command git -c user.name=t -c user.email=t@example.invalid -c init.defaultBranch=main "$@"; }
@@ -105,7 +108,7 @@ run_promote() {
     local what=$1 old=$2 target=$3
     gitx -C "$tmp/seed" push -q -f "$tmp/app.git" "$old:refs/heads/main" "$target:refs/heads/edge" ||
         { fail "$what: cannot seed the bare repo"; return; }
-    : > "$FAKE/calls"
+    : > "$FAKE/calls"; rm -f "$FAKE_GIT/calls"
     timeout 60 bash "$org/scripts/agents/promote.sh" app "$target" > "$tmp/out" 2>&1
     code=$?
     echo "$code" > "$tmp/code"
@@ -298,6 +301,40 @@ expect_ok "many closed issues"
     fail "many closed issues: $(wc -l < "$FAKE/calls") GitHub calls, expected 2 list calls"
 grep -q '^pr list ' "$FAKE/calls" && grep -q '^issue list ' "$FAKE/calls" ||
     fail "many closed issues: expected only pr list and issue list"
+
+new_case
+echo '[]' > "$FAKE/prs.json"
+timeout_message="fatal: unable to access 'https://github.com/viptv-org/app.git/': SSL connection timeout"
+main() { "$REAL_GIT" --git-dir="$tmp/app.git" rev-parse main; }
+# promotes <what> <exit code> <main afterwards> <pushes>
+promotes() {
+    echo "  $1: exit $(cat "$tmp/code"), $(git_calls 'push -q origin') pushes"
+    [ "$(cat "$tmp/code")" = "$2" ] || fail "$1: exit $(cat "$tmp/code"), expected $2"
+    [ "$(main)" = "$3" ] || fail "$1: main is at $(main), expected $3"
+    [ "$(git_calls 'push -q origin')" = "$4" ] || fail "$1: $(git_calls 'push -q origin') pushes, expected $4"
+    rm -f "$FAKE_GIT"/fail-*
+}
+n=$(mk "next" -p "$base")
+git_fails fetch before "$timeout_message"
+run_promote "the fetch times out once" "$base" "$n"
+promotes "the fetch times out once" 0 "$n" 1
+
+git_fails push before "$timeout_message"
+run_promote "the push times out once" "$base" "$n"
+promotes "the push times out once" 0 "$n" 2
+
+git_fails push after "$timeout_message"
+run_promote "the push arrives but its answer is lost" "$base" "$n"
+promotes "the push arrives but its answer is lost" 0 "$n" 1
+grep -q '^promoted app main' "$tmp/out" || fail "a promotion with a lost answer is not reported"
+
+for _ in 1 2 3; do git_fails push before "$timeout_message"; done
+run_promote "the connection never comes back" "$base" "$n"
+promotes "the connection never comes back" 128 "$base" 3
+
+git_fails push before "error: failed to push some refs; ! [remote rejected] main -> main (protected branch hook declined)"
+run_promote "GitHub rejects the push" "$base" "$n"
+promotes "GitHub rejects the push" 128 "$base" 1
 
 [ "$failures" = 0 ] || { echo "$failures failure(s)" >&2; exit 1; }
 echo PASS

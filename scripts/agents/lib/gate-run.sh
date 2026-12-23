@@ -18,6 +18,14 @@
 # "choosing" before it fetches the branch and the commit once it has picked one,
 # so a merge that reads any other note knows the gate's next pick includes it.
 #
+#   gate_covers <repo> <epoch>        # the running gate now covers these trains
+#
+# A merge train that waits for the running gate leaves the file
+# <GATE_LOCK_ROOT>/viptv-train-<repo>.pending.<name> once its merges are on the
+# branch, and starts no gate of its own when the file is gone by its turn. A gate
+# that moves to a newer commit removes the files left up to the time given: the
+# commit it moved to contains their merges.
+#
 # Overrides: GATE_LOG_ROOT (default /tmp/viptv-gate-logs),
 # GATE_LOCK_ROOT (default /tmp), GATE_LOG_KEEP_DAYS (default 7).
 # The test sets the roots to a scratch directory.
@@ -46,6 +54,14 @@ gate_note() {
 
 gate_noted() {
     cat "${GATE_LOCK_ROOT:-/tmp}/viptv-gate-$1.lock.commit" 2>/dev/null || true
+}
+
+gate_covers() {
+    local file names=
+    while IFS= read -r file; do
+        rm -f -- "$file" && names="$names ${file##*.pending.}"
+    done < <(find "${GATE_LOCK_ROOT:-/tmp}" -maxdepth 1 -name "viptv-train-$1.pending.*" ! -newermt "@$2" 2>/dev/null)
+    [ -z "$names" ] || echo "gate $1: covers the waiting trains$names"
 }
 
 gate_logs() {
