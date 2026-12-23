@@ -15,10 +15,7 @@ set -euo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
 app=$(cd -- "${1:?usage: publish-desktop-update.sh <app checkout>}" && pwd)
-config=${K8S_DEV_CONFIG:-$ORG_ROOT/.kmp-dev/config.env}
-# shellcheck source=/dev/null
-. "$config"
-export K8S_DEV_CONFIG=$config
+. "$here/lib/desktop-feed.sh"
 tool=$app/tools/publish_desktop_update.py
 [ -f "$tool" ] || { echo "no $tool: this app commit has no desktop updater; nothing published"; exit 0; }
 
@@ -52,10 +49,6 @@ if [ -n "$portable" ]; then
     }
 fi
 
-# kmp.sh stages the web root under the same lock and carries updates/ across rebuilds.
-exec 7>"$KMP_STATE/.web-stage.lock"
-flock 7
-python3 "$tool" "$image" "$KMP_STATE/web/updates/desktop/linux-x64" \
-    --base-url "https://$KMP_HOSTNAME/updates/desktop/linux-x64"
-"$here/k8s-dev.sh" put "$KMP_STATE/web/updates" web/updates
+desktop_feed_lock
+desktop_feed_publish "$tool" "$image" linux-x64
 echo "published $(git -C "$app" rev-parse --short HEAD) to https://$KMP_HOSTNAME/updates/desktop/linux-x64/update.json"

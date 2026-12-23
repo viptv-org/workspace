@@ -1,0 +1,7 @@
+[Unit]
+Description=Publish the Windows and Mac installers built from app main to their update feeds
+
+[Service]
+Type=oneshot
+ExecStart=%h/code/viptv-org/scripts/agents/publish-desktop-installers.sh
+TimeoutStartSec=45min

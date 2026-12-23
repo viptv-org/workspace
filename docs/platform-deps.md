@@ -114,6 +114,18 @@ use: 34 MiB per runtime, 350 MiB per JDK, newest three kept. A new
 40 seconds to the gate, `tools/verify_desktop.py` alone 31 of them. The image
 must pass that verification or the script publishes nothing.
 
+### The Windows and Mac desktop update feeds
+
+`scripts/agents/publish-desktop-installers.sh` publishes the MSI and DMG that the
+app's `platform-builds.yml` built from `main`, each on its own, to `windows-x64`
+and `macos-arm64`. The systemd --user timer in
+`deploy/systemd/viptv-desktop-installers.timer` runs it every ten minutes;
+`journalctl --user -u viptv-desktop-installers` says what it published, refused or
+waits for, and `--dry-run` shows what the next run would do. It refuses an
+installer whose packaged version isn't its commit's
+(`1000 + git rev-list --count`). No job builds an Intel Mac installer, so
+`macos-x64` has no feed.
+
 ## What each repository needs
 
 | Repo | Toolchain |
