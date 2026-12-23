@@ -34,14 +34,18 @@ maybe_fail() {
 }
 case "$1 $2" in
 "pr list")
+    case " $* " in *" --search sort:updated-desc "*) ;; *) fail "pr list did not ask for sort:updated-desc" ;; esac
     maybe_fail list
     cat "$FAKE/prs.json" ;;
-"pr view")
-    maybe_fail "pr-$3"
-    jq -c --argjson n "$3" '.[] | select(.number == $n) | {body, headRefName}' "$FAKE/prs.json" ;;
-"issue view")
-    maybe_fail "issue-$3"
-    cat "$FAKE/issue-$3.state" ;;
+"issue list")
+    maybe_fail issue-list
+    {
+        for f in "$FAKE"/issue-*.state; do
+            [ -e "$f" ] || continue
+            [ "$(cat "$f")" = OPEN ] || continue
+            n=${f##*/issue-}; printf '%s\n' "${n%.state}"
+        done
+    } | jq -Rsc 'split("\n") | map(select(length > 0) | tonumber) | map({number: .})' ;;
 "issue close")
     maybe_fail "close-$3"
     echo "$3" >> "$FAKE/closed" ;;
@@ -194,6 +198,23 @@ expect_closed "Refs-only PR" ""
 expect_ok "Refs-only PR"
 
 new_case
+f14=$(mk "fix: long refs" -p "$base")
+m14=$(mk "Merge pull request #14 from viptv-org/fix/114-long-refs" -p "$base" -p "$f14")
+python3 - <<'PY' > "$tmp/long-body"
+print("Refs viptv-org/app#114")
+for _ in range(8000):
+    print("x" * 80)
+PY
+jq -nc --argjson number 14 --rawfile body "$tmp/long-body" --arg headRefName fix/114-long-refs \
+    --arg headRefOid "$f14" --arg merge "$m14" --arg mergedAt "2026-12-01T09:06:30Z" \
+    '{number: $number, body: $body, headRefName: $headRefName, headRefOid: $headRefOid, mergeCommit: {oid: $merge}, mergedAt: $mergedAt}' |
+    jq -s . > "$FAKE/prs.json"
+issue 114 OPEN
+run_promote "long Refs-only PR" "$base" "$m14"
+expect_closed "long Refs-only PR" ""
+expect_ok "long Refs-only PR"
+
+new_case
 f9=$(mk "fix: fallback" -p "$base")
 m9=$(mk "Merge pull request #9 from viptv-org/fix/109-fallback" -p "$base" -p "$f9")
 pr 9 "No issue named in the body" fix/109-fallback "$f9" "$m9" "2026-12-01T09:07:00Z" |
@@ -214,12 +235,12 @@ m11=$(mk "Merge pull request #11 from viptv-org/fix/111-after" -p "$m10" -p "$f1
 } | jq -s . > "$FAKE/prs.json"
 issue 110 OPEN
 issue 111 OPEN
-: > "$FAKE/fail-issue-110"
+: > "$FAKE/fail-events-110"
 run_promote "GitHub timeout" "$base" "$m11"
 expect_closed "GitHub timeout" 111
 expect_ok "GitHub timeout"
 grep -q '110' "$tmp/out" || fail "GitHub timeout: the failed issue is not named"
-[ "$(grep -c '^issue view 110 ' "$FAKE/calls")" = 3 ] || fail "GitHub timeout: issue #110 was not retried three times"
+[ "$(grep -c 'issues/110/events' "$FAKE/calls")" = 3 ] || fail "GitHub timeout: issue #110 was not retried three times"
 
 new_case
 f12=$(mk "fix: flaky" -p "$base")
@@ -227,8 +248,8 @@ m12=$(mk "Merge pull request #12 from viptv-org/fix/112-flaky" -p "$base" -p "$f
 pr 12 "Closes viptv-org/app#112" fix/112-flaky "$f12" "$m12" "2026-12-01T09:10:00Z" |
     jq -s . > "$FAKE/prs.json"
 issue 112 OPEN
-: > "$FAKE/flaky-issue-112"
-echo 1 > "$FAKE/flaky-issue-112.limit"
+: > "$FAKE/flaky-events-112"
+echo 1 > "$FAKE/flaky-events-112.limit"
 run_promote "GitHub failure retried" "$base" "$m12"
 expect_closed "GitHub failure retried" 112
 expect_ok "GitHub failure retried"
@@ -245,6 +266,38 @@ expect_closed "merged list timeout" ""
 expect_ok "merged list timeout"
 grep -qi 'merged PRs\|lists merged' "$tmp/out" || fail "merged list timeout: the failure is not named"
 ! grep -q '^pr view ' "$FAKE/calls" || fail "used one pr view call per PR"
+
+new_case
+f15=$(mk "fix: open list timeout" -p "$base")
+m15=$(mk "Merge pull request #15 from viptv-org/fix/115-open-list" -p "$base" -p "$f15")
+pr 15 "Closes viptv-org/app#115" fix/115-open-list "$f15" "$m15" "2026-12-01T09:12:00Z" |
+    jq -s . > "$FAKE/prs.json"
+issue 115 OPEN
+: > "$FAKE/fail-issue-list"
+run_promote "open list timeout" "$base" "$m15"
+expect_closed "open list timeout" ""
+expect_ok "open list timeout"
+grep -qi 'open issues' "$tmp/out" || fail "open list timeout: the failure is not named"
+
+new_case
+pr_lines=$tmp/pr-lines
+: > "$pr_lines"
+prev=$base
+for i in $(seq 1 200); do
+    num=$((1000 + i)) issue=$((2000 + i))
+    prev=$(mk "Merge pull request #$num from viptv-org/fix/$issue-old" -p "$prev")
+    pr "$num" "Closes viptv-org/app#$issue" "fix/$issue-old" "$prev" "$prev" "2026-11-01T09:00:00Z" >> "$pr_lines"
+    printf 'CLOSED\n' > "$FAKE/issue-$issue.state"
+    printf '[]\n' > "$FAKE/events-$issue.json"
+done
+jq -s . < "$pr_lines" > "$FAKE/prs.json"
+run_promote "many closed issues" "$base" "$prev"
+expect_closed "many closed issues" ""
+expect_ok "many closed issues"
+[ "$(wc -l < "$FAKE/calls")" = 2 ] ||
+    fail "many closed issues: $(wc -l < "$FAKE/calls") GitHub calls, expected 2 list calls"
+grep -q '^pr list ' "$FAKE/calls" && grep -q '^issue list ' "$FAKE/calls" ||
+    fail "many closed issues: expected only pr list and issue list"
 
 [ "$failures" = 0 ] || { echo "$failures failure(s)" >&2; exit 1; }
 echo PASS

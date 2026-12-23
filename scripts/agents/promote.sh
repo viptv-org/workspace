@@ -30,9 +30,12 @@ gh_retry() {
 close_issues() (
     set +e
     local repo=$1 target=$2 tag=${3:-}
-    local prs pr num merged_at merge_sha head_sha oid contained body state reopened events n issues
+    local prs open_json open_list pr num merged_at merge_sha head_sha oid contained body reopened events n issues
     prs=$(gh_retry "$repo merged PRs" gh pr list -R "viptv-org/$repo" --state merged --limit 200 \
-        --json number,body,headRefName,headRefOid,mergeCommit,mergedAt) || return 0
+        --search "sort:updated-desc" --json number,body,headRefName,headRefOid,mergeCommit,mergedAt) || return 0
+    open_json=$(gh_retry "$repo open issues" gh issue list -R "viptv-org/$repo" \
+        --state open --limit 1000 --json number) || return 0
+    open_list=$(jq -r '.[].number' <<<"$open_json" | tr '\n' ' ')
     while IFS= read -r pr; do
         [ -n "$pr" ] || continue
         num=$(jq -r .number <<<"$pr")
@@ -50,16 +53,14 @@ close_issues() (
         done
         [ -n "$contained" ] || continue
         body=$(jq -r '.body // ""' <<<"$pr")
-        issues=$(printf '%s\n' "$body" |
-            grep -oiE "(close[sd]?|fix(e[sd])?|resolve[sd]?):? (viptv-org/$repo)?#[0-9]+" |
+        issues=$(grep -oiE "(close[sd]?|fix(e[sd])?|resolve[sd]?):? (viptv-org/$repo)?#[0-9]+" <<<"$body" |
             grep -oE '[0-9]+$' | sort -u || true)
         [ -n "$issues" ] ||
-            printf '%s\n' "$body" | grep -qiE "\brefs:? (viptv-org/$repo)?#[0-9]+" ||
+            grep -qiE "\brefs:? (viptv-org/$repo)?#[0-9]+" <<<"$body" ||
             issues=$(jq -r '.headRefName // ""' <<<"$pr" | sed -nE 's#^[a-z]+/([0-9]+)-.*#\1#p')
         for n in $issues; do
             [ -n "$n" ] || continue
-            state=$(gh_retry "$repo issue #$n" gh issue view "$n" -R "viptv-org/$repo" --json state --jq .state) || continue
-            [ "$state" = OPEN ] || continue
+            case " $open_list " in *" $n "*) ;; *) continue ;; esac
             events=$(gh_retry "$repo issue #$n events" gh api --paginate \
                 "repos/viptv-org/$repo/issues/$n/events" \
                 --jq '.[] | select(.event == "reopened") | .created_at') || continue
