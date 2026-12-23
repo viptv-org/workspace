@@ -11,6 +11,7 @@
 #   PRUNE_ORG_ROOT           org root holding the repo clones (default $ORG_ROOT)
 #   PRUNE_WS_ROOT            workspace repo clone (default $WS_ROOT)
 #   PRUNE_DISK_THRESHOLD     percent at which the incremental cache is dropped (default 80)
+#   PRUNE_DISK_USE           used percent of the build cache disk (default df on PRUNE_TARGET_ROOT)
 
 prune_targets() {
     local target_root=${PRUNE_TARGET_ROOT:-/srv/fast}
@@ -81,7 +82,7 @@ prune_targets() {
     done
 
     local use
-    use=$(df -P "$target_root" 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}')
+    use=${PRUNE_DISK_USE:-$(df -P "$target_root" 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}')}
     case "$use" in ''|*[!0-9]*) use=0;; esac
     if [ "$use" -gt "$threshold" ]; then
         local inc=$target_root/rust-target/debug/incremental

@@ -177,10 +177,12 @@ sqlite3.connect(sys.argv[1]).executescript("create table t(x); insert into t val
 rows() { python3 -I -c 'import sqlite3, sys
 print(sqlite3.connect(sys.argv[1]).execute("select count(*) from t").fetchone()[0])' "$1"; }
 export PATH=$tmp/bin:$PATH
+now=1767225600 disk_total=200 disk_free=100
 
 export TMPDIR=$tmp/tmpdir FAKE_LOG=$tmp/log FAKE_DIR=$tmp K8S_DEV_CONFIG=$tmp/config.env DEV_GATEWAY_STATE=$gateway_state \
     K8S_DEV_KUBECTL=$tmp/bin/kubectl K8S_DEV_SUDO=$tmp/bin/sudo K8S_DEV_DOCKER=$tmp/bin/docker K8S_DEV_BUILDER=$tmp/bin/podman \
-    K8S_DEV_CTR=$tmp/bin/ctr K8S_DEV_IMPORT=$tmp/bin/import K8S_DEV_CLOUDFLARED=$tmp/bin/cloudflared K8S_DEV_SYSTEMCTL=$tmp/bin/systemctl
+    K8S_DEV_CTR=$tmp/bin/ctr K8S_DEV_IMPORT=$tmp/bin/import K8S_DEV_CLOUDFLARED=$tmp/bin/cloudflared K8S_DEV_SYSTEMCTL=$tmp/bin/systemctl \
+    K8S_DEV_NOW=$now K8S_DEV_DISK_TOTAL_BYTES=$((disk_total * 1024 ** 3)) K8S_DEV_DISK_FREE_BYTES=$((disk_free * 1024 ** 3))
 run() { : > "$FAKE_LOG"; out=$(timeout 30 "$script" "$@" 2>&1); code=$?; }
 
 echo "tracked manifests carry no private values:"
@@ -429,11 +431,10 @@ FAKE_BACKEND_READY=0 FAKE_GATEWAY_READY=1 run ensure-images
 [ $code = 0 ] || fail "ensure-images exited $code: $out"
 [ -z "$out" ] || fail "ensure-images reported before the grace period: $out"
 [ -s "$state/k8s/backend-unready-since" ] || fail "ensure-images did not record when the backend stopped being ready"
-printf '%s\n' "$(( $(date +%s) - 300 ))" > "$state/k8s/backend-unready-since"
+printf '%s\n' "$((now - 300))" > "$state/k8s/backend-unready-since"
 FAKE_BACKEND_READY=0 FAKE_GATEWAY_READY=1 run ensure-images
 [ $code = 0 ] || fail "ensure-images exited $code: $out"
-[ "$(wc -l <<<"$out")" = 1 ] || fail "expected one alert line: $out"
-grep -q '^k8s-dev: backend has no ready pod' <<<"$out" || fail "the unready alert is unclear: $out"
+[ "$out" = "k8s-dev: backend has no ready pod for 5m" ] || fail "the unready alert is unclear: $out"
 FAKE_BACKEND_READY=1 FAKE_GATEWAY_READY=1 run ensure-images
 [ $code = 0 ] || fail "ensure-images exited $code: $out"
 [ -z "$out" ] || fail "a recovered deployment still alerted: $out"
@@ -444,36 +445,20 @@ reset_records
 printf '%s\n' "$ref_b" > "$state/k8s/backend-image"
 printf '%s\n' "$ref_g" > "$state/k8s/gateway-image"
 printf 'docker.io/%s\ndocker.io/%s\n' "$ref_b" "$ref_g" > "$tmp/ctr-images"
-mapfile -t hard < <(python3 -I -c '
-import os
-root = "/var/lib/kubelet" if os.path.isdir("/var/lib/kubelet") else "/"
-st = os.statvfs(root)
-free = st.f_frsize * st.f_bavail
-Mi = 1024**2
-GiB = 1024**3
-print(f"{int((free + 2 * GiB) // Mi)}Mi")
-print(f"{int((free - 2 * GiB) // Mi)}Mi")
-print(f"{max(0, int(min(free - 11 * GiB, free * 0.6) // Mi))}Mi")
-print(int(free))
-')
-printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"%s"}}}\n' "${hard[0]}" > "$tmp/configz.json"
+printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"%sMi"}}}\n' "$(( (disk_free + 2) * 1024 ))" > "$tmp/configz.json"
 run ensure-images
 [ $code = 0 ] || fail "ensure-images exited $code: $out"
-[ "$(wc -l <<<"$out")" = 1 ] || fail "expected one disk alert line: $out"
-grep -q '^k8s-dev: disk free .* at or below the kubelet eviction limit .*nodefs.available' <<<"$out" ||
+[ "$out" = "k8s-dev: disk free ${disk_free}.0 GiB at or below the kubelet eviction limit $((disk_free + 2)).0 GiB (nodefs.available $(( (disk_free + 2) * 1024 ))Mi on threaderipper-server-nvme)" ] ||
     fail "an at-limit disk alert is unclear: $out"
-printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"%s"}}}\n' "${hard[1]}" > "$tmp/configz.json"
+printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"%sMi"}}}\n' "$(( (disk_free - 2) * 1024 ))" > "$tmp/configz.json"
 run ensure-images
 [ $code = 0 ] || fail "ensure-images exited $code: $out"
-[ "$(wc -l <<<"$out")" = 1 ] || fail "expected one disk warning line: $out"
-grep -q '^k8s-dev: disk free .*, 2\.0 GiB above the kubelet eviction limit .*nodefs.available' <<<"$out" ||
+[ "$out" = "k8s-dev: disk free ${disk_free}.0 GiB, 2.0 GiB above the kubelet eviction limit $((disk_free - 2)).0 GiB (nodefs.available $(( (disk_free - 2) * 1024 ))Mi on threaderipper-server-nvme)" ] ||
     fail "an above-limit disk warning is unclear: $out"
-if [ "${hard[3]}" -gt $((10 * 1024 * 1024 * 1024)) ]; then
-    printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"%s"}}}\n' "${hard[2]}" > "$tmp/configz.json"
-    run ensure-images
-    [ $code = 0 ] || fail "ensure-images exited $code: $out"
-    [ -z "$out" ] || fail "disk above the warning line still alerted: $out"
-fi
+printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"%sMi"}}}\n' "$(( (disk_free - 40) * 1024 ))" > "$tmp/configz.json"
+run ensure-images
+[ $code = 0 ] || fail "ensure-images exited $code: $out"
+[ -z "$out" ] || fail "disk above the warning line still alerted: $out"
 
 echo "deploy pins the imported image and still prunes old ones:"
 reset_records
