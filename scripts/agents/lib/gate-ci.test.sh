@@ -451,6 +451,61 @@ echo "a newer commit takes over from one that waits for a runner:"
     ends "the oldest iOS run has a runner"   ios-left+running job-left+behind 20,21
     ends "another one is queued after a failure" no-ios+red-requeued job-left+behind 11,20,21
     LOSE=jobs-11 ends "GitHub does not list its jobs" ios-left+queued job-left+behind 20,21
+
+    echo "merges faster than the checks still give the gate a newer green commit:"
+    for n in $(seq 0 12); do
+        git -C "$tmp/seed" -c user.name=t -c user.email=t@t commit -q --allow-empty -m "m$n"
+    done
+    read -ra merge <<< "$(git -C "$tmp/seed" rev-list --reverse -n 13 HEAD | paste -sd' ')"
+    # What <commit>'s checks say at <merge>, when nobody ended them: three merges until they are green.
+    checks_pass() { if [ $(($2 - $1)) -lt 3 ]; then echo job-left queued; else echo no-ios queued; fi; }
+    first_two_red() { case $1:$2 in 1:1|2:2) checks_pass "$@" ;; [12]:*) echo job-red queued ;; *) checks_pass "$@" ;; esac; }
+    second_on_mac() { case $1:$2 in 2:[34]) echo job-left running ;; 2:5) echo no-ios running ;; 2:2) checks_pass "$@" ;; 2:*) echo green green ;; *) checks_pass "$@" ;; esac; }
+    # steady <what the checks say>: twelve merges, one between two looks of a gate that
+    # holds the commit before them, whose iOS run never gets a runner.
+    steady() (
+        export GATE_LOCK_ROOT=$tmp/steady-$1
+        GATE_LOCK=$GATE_LOCK_ROOT/viptv-gate-app.lock most=0 moves=0 held=0 is=()
+        git clone -q --bare "$tmp/seed" "$GATE_LOCK_ROOT/remote.git"
+        git clone -q "$GATE_LOCK_ROOT/remote.git" "$GATE_LOCK_ROOT/clone"
+        . "$here/gate-run.sh"
+        . "$here/gate-ci.sh"
+        fake_github "$GATE_LOCK_ROOT/github"
+        # becomes <commit> <app checks> <ios>
+        becomes() { [ "${is[$1]:-}" = "$2 $3" ] || { is[$1]="$2 $3"; fake_checks "${merge[$1]}" "$((100 + $1))0" "$2" "$3"; }; }
+        apply_ended() {
+            local id
+            for id in $(cat "$FAKE_GITHUB/ended" 2>/dev/null); do becomes $((id / 10 - 100)) cancelled withdrawn; done
+        }
+        gate_note "${merge[0]}"
+        for n in $(seq 0 12); do
+            git --git-dir="$GATE_LOCK_ROOT/remote.git" update-ref refs/heads/edge "${merge[n]}"
+            git -C "$GATE_LOCK_ROOT/clone" fetch -q origin
+            becomes 0 no-ios queued
+            for i in $(seq 1 "$n"); do
+                [ "${is[i]:-}" = "cancelled withdrawn" ] || becomes "$i" $($1 "$i" "$n")
+            done
+            gate_ci_end_older owner/app edge "${merge[n]}" "$GATE_LOCK_ROOT/clone" "app checks" "iOS simulator"
+            apply_ended
+            busy=$(cat "$FAKE_GITHUB"/runs-* | jq -s '[.[].workflow_runs[] | select(.status != "completed") | .head_sha] | unique | length')
+            [ "$busy" -le "$most" ] || most=$busy
+            gate_ci_next owner/app edge "${merge[held]}" "$GATE_LOCK_ROOT/clone" "app checks" || continue
+            while [ "${merge[held]}" != "$GATE_CI_NEXT" ]; do held=$((held + 1)); done
+            moves=$((moves + 1))
+            gate_note "$GATE_CI_NEXT"
+            gate_ci_end_replaced owner/app edge "$GATE_CI_NEXT" "$GATE_LOCK_ROOT/clone" "app checks" "iOS simulator"
+            apply_ended
+        done
+        echo "  $1: the gate moved $moves times, up to merge $held; at most $most commits kept runs"
+        [ "$moves" -ge 2 ] && [ "$held" -ge 6 ] || echo "FAIL: $1: the gate stayed behind"
+        [ "$most" -le 3 ] || echo "FAIL: $1: $most commits kept runs"
+    )
+    for says in checks_pass first_two_red second_on_mac; do steady $says > "$tmp/$says.log" 2>&1 & done
+    wait
+    for says in checks_pass first_two_red second_on_mac; do
+        grep -E "^(  $says: |FAIL)" "$tmp/$says.log" || echo "FAIL: $says printed nothing"
+        ! grep -q '^FAIL' "$tmp/$says.log" && grep -q "^  $says: " "$tmp/$says.log" || { bad=1; cat "$tmp/$says.log"; }
+    done
     exit $bad
 ) || fail "taking over"
 

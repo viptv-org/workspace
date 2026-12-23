@@ -228,49 +228,90 @@ gate_ci_next() {
     [ -n "$GATE_CI_NEXT" ]
 }
 
-# gate_ci_end_run <slug> <run id> <its workflow>: force-cancels the run. Refuses a
-# scarce run that has a runner, or when GitHub doesn't say whether it has one.
-gate_ci_end_run() {
+# gate_ci_no_runner <slug> <run id>: the run never got a runner. Fails when it has
+# one, or when GitHub doesn't say.
+gate_ci_no_runner() {
     local ran
-    if [ "$3" = "${GATE_CI_SCARCE:-}" ]; then
-        ran=$(${GATE_GH:-gh} api "repos/$1/actions/runs/$2/jobs?filter=latest&per_page=100" \
-            --jq '[.jobs[] | select((.runner_id // 0) > 0 or ((.steps // []) | length) > 0)] | length') || return 1
-        [ "$ran" = 0 ] || return 1
-    fi
+    ran=$(${GATE_GH:-gh} api "repos/$1/actions/runs/$2/jobs?filter=latest&per_page=100" \
+        --jq '[.jobs[] | select((.runner_id // 0) > 0 or ((.steps // []) | length) > 0)] | length') || return 1
+    [ "$ran" = 0 ]
+}
+
+# gate_ci_end_run <slug> <run id> <its workflow>: force-cancels the run, unless it
+# is a scarce run that has or may have a runner.
+gate_ci_end_run() {
+    [ "$3" != "${GATE_CI_SCARCE:-}" ] || gate_ci_no_runner "$1" "$2" || return 1
     ${GATE_GH:-gh} api "repos/$1/actions/runs/$2/force-cancel" -X POST >/dev/null 2>&1
 }
 
-gate_ci_end_replaced() {
-    local slug=$1 branch=$2 tested=$3 clone=$4 runs id sha name url wanted w branchjq kept=
+# gate_ci_unfinished <slug> <branch> <sha> <clone> <workflow>...: the id, commit,
+# workflow and address of each unfinished run of the commits before <sha>, the
+# scarce workflow's first.
+gate_ci_unfinished() {
+    local slug=$1 branch=$2 tested=$3 clone=$4 id sha name url w
     shift 4
-    [ $# -gt 0 ] || return 0
-    branchjq=${branch//\"/\\\"}
-    runs=$(${GATE_GH:-gh} api "repos/$slug/actions/runs?branch=$branch&event=push&per_page=100" \
-        --jq "[.workflow_runs[] | select(.status != \"completed\" and .event == \"push\" and .head_branch == \"$branchjq\")] | sort_by(.name != \"${GATE_CI_SCARCE:-}\") | .[] | \"\(.id)\t\(.head_sha)\t\(.name)\t\(.html_url)\"") || return 0
+    ${GATE_GH:-gh} api "repos/$slug/actions/runs?branch=$branch&event=push&per_page=100" \
+        --jq "[.workflow_runs[] | select(.status != \"completed\" and .event == \"push\" and .head_branch == \"${branch//\"/\\\"}\")] | sort_by(.name != \"${GATE_CI_SCARCE:-}\") | .[] | \"\(.id)\t\(.head_sha)\t\(.name)\t\(.html_url)\"" |
+        while IFS=$'\t' read -r id sha name url; do
+            [ "$sha" != "$tested" ] || continue
+            for w in "$@"; do
+                [ "$name" = "$w" ] || continue
+                ! git -C "$clone" merge-base --is-ancestor "$sha" "$tested" 2>/dev/null || printf '%s\t%s\t%s\t%s\n' "$id" "$sha" "$name" "$url"
+            done
+        done
+}
+
+gate_ci_end_replaced() {
+    local slug=$1 branch=$2 id sha name url kept=${GATE_CI_KEEP:-}
     while IFS=$'\t' read -r id sha name url; do
         [ -n "$id" ] || continue
-        [ "$sha" != "$tested" ] && [ "$sha" != "${GATE_CI_KEEP:-}" ] || continue
-        wanted=
-        for w in "$@"; do
-            [ "$name" = "$w" ] && wanted=1 && break
-        done
-        [ -n "$wanted" ] || continue
-        git -C "$clone" merge-base --is-ancestor "$sha" "$tested" 2>/dev/null || continue
         case $kept in *"$sha"*) continue ;; esac
-        gate_ci_end_run "$slug" "$id" "$name" || { [ "$name" != "${GATE_CI_SCARCE:-}" ] || kept="$kept $sha"; continue; }
+        gate_ci_end_run "$slug" "$id" "$name" || {
+            [ "$name" != "${GATE_CI_SCARCE:-}" ] || git -C "$4" merge-base --is-ancestor "$sha" "${GATE_CI_PASSED:-}" 2>/dev/null || kept="$kept $sha"
+            continue
+        }
         echo "gate $branch: ended replaced $name run for ${sha:0:7} ($url)"
+    done <<< "$(gate_ci_unfinished "$@")"
+}
+
+# gate_ci_spared <gate's commit> <slug> <branch> <merged sha> <clone> <workflow>...:
+# prints the commit that keeps its runs next to the gate's and the merged one: the
+# oldest between them that is unfinished and not red. Prints none when the scarce run
+# of a commit between them has a runner, because that commit keeps its runs already.
+gate_ci_spared() {
+    local noted=$1 slug=$2 merged=$4 clone=$5 workflow=$6 runs id sha name url
+    local GATE_CI GATE_CI_URL GATE_CI_SCARCE_STATE GATE_CI_SCARCE_RUN
+    shift
+    runs=$(gate_ci_unfinished "$@")
+    while IFS=$'\t' read -r id sha name url; do
+        [ "$name" = "${GATE_CI_SCARCE:-}" ] && ! git -C "$clone" merge-base --is-ancestor "$sha" "$noted" 2>/dev/null || continue
+        gate_ci_no_runner "$slug" "$id" || return 0
     done <<< "$runs"
+    for sha in $(git -C "$clone" rev-list --first-parent --reverse "$noted..$merged" 2>/dev/null); do
+        case $runs in *"$sha"*) ;; *) continue ;; esac
+        git -C "$clone" merge-base --is-ancestor "$noted" "$sha" 2>/dev/null || continue
+        GATE_DRY_RUN=1 gate_ci_read "$slug" "$workflow" "$sha" "$clone"
+        case $GATE_CI in pending|waiting) echo "$sha"; return ;; esac
+    done
 }
 
 # gate_ci_end_older <owner/repo> <branch> <merged sha> <clone> <workflow>...: after
 # a merge, ends the runs of the commits before it, except the one the repo's gate
-# tests and those whose scarce run has a runner. Ends nothing while the gate's
-# commit isn't known.
+# tests, those whose scarce run has a runner, and gate_ci_spared's: merges faster
+# than the checks then still leave a running gate a newer green commit to move to.
+# The gate can't go back to a commit before its own, so of such a commit only a
+# scarce run that has a runner goes on.
+# Ends nothing while the gate's commit isn't known or when it changes meanwhile.
 gate_ci_end_older() {
-    local noted
+    local noted spared=
     noted=$(gate_noted "${1#*/}")
-    case $noted in ''|choosing) return 0 ;; esac
-    GATE_CI_KEEP=$noted gate_ci_end_replaced "$@"
+    case $noted in
+        ''|choosing) return 0 ;;
+        idle) ;;
+        *) spared=$(gate_ci_spared "$noted" "$@") ;;
+    esac
+    [ "$(gate_noted "${1#*/}")" = "$noted" ] || return 0
+    GATE_CI_KEEP="$noted $spared" GATE_CI_PASSED=$noted gate_ci_end_replaced "$@"
 }
 
 gate_ci_target() { :; }
