@@ -55,6 +55,13 @@ case $FAKE_MODE in
         echo "BUILD FAILED"
         exit 1 ;;
     broken) echo "BUILD FAILED"; exit 1 ;;
+    lock|lock-stuck|lock-source|lock-tests)
+        [ "$FAKE_MODE$attempts" != lock2 ] || { echo "BUILD SUCCESSFUL"; exit 0; }
+        [ "$FAKE_MODE" != lock-source ] || echo "e: file:///src/commonMain/kotlin/Broken.kt:3:1 unresolved reference: nope"
+        [ "$FAKE_MODE" != lock-tests ] || echo "> There were failing tests. See the report"
+        echo "> Timeout waiting to lock Build cache (/home/me/.gradle/caches/build-cache-1). It is currently in use by another process."
+        echo "BUILD FAILED"
+        exit 1 ;;
     *) echo "BUILD SUCCESSFUL"; exit 0 ;;
 esac
 GRADLE
@@ -63,7 +70,7 @@ chmod +x "$tmp/gradlew"
 # run_gate <mode>: runs the lib's gate_gradle the way a gate does, in the fake
 # clone with the fake gradle; leaves its exit code in $code.
 run_gate() {
-    rm -f "$tmp/attempts" "$tmp/desktopTest.log" "$tmp/desktopTest-cache-fault.log"
+    rm -f "$tmp/attempts" "$tmp/desktopTest.log" "$tmp/desktopTest-cache-fault.log" "$tmp/desktopTest-lock-timeout.log"
     FAKE_MODE=$1 FAKE_ATTEMPTS=$tmp/attempts FAKE_CLONE=$clone \
         bash -c '. "$1/kotlin-cache.sh"; shift; gate_gradle "$@"' \
         _ "$here" "$clone" "$tmp/desktopTest.log" "$tmp/gradlew" --max-workers=1 \
@@ -125,6 +132,25 @@ run_gate cache-stuck
 [ "$code" = 1 ] || fail "an unfixable cache fault exited $code, expected 1"
 [ "$(attempts)" = 2 ] || fail "an unfixable cache fault ran the build $(attempts) time(s), expected 2"
 echo "  attempts $(attempts), RED"
+
+echo "a lock another build held is retried once with the caches kept:"
+plant
+run_gate lock
+[ "$code" = 0 ] || fail "a lock timeout still failed the gate: exit $code $(cat "$tmp/gate.out")"
+[ "$(attempts)" = 2 ] || fail "a lock timeout ran the build $(attempts) time(s), expected 2"
+grep -q 'held a Gradle lock' "$tmp/gate.out" || fail "the gate did not say it retried: $(cat "$tmp/gate.out")"
+grep -q 'Timeout waiting to lock' "$tmp/desktopTest-lock-timeout.log" || fail "the lock timeout's log was not kept"
+grep -q 'BUILD SUCCESSFUL' "$tmp/desktopTest.log" || fail "the retry's log is not the gate's log"
+[ -d "$clone/composeApp/build/kotlin" ] || fail "a lock timeout deleted the Kotlin caches"
+run_gate lock-stuck
+[ "$code" = 1 ] || fail "a lock that stays held exited $code, expected 1"
+[ "$(attempts)" = 2 ] || fail "a lock that stays held ran the build $(attempts) time(s), expected 2"
+for mode in lock-source lock-tests; do
+    run_gate $mode
+    [ "$code" = 1 ] || fail "$mode exited $code, expected 1"
+    [ "$(attempts)" = 1 ] || fail "$mode ran the build $(attempts) time(s), expected 1"
+done
+echo "  retried once; a source error or a failing test beside it is not retried"
 
 logical_lines() {
     awk '
