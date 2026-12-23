@@ -2,16 +2,17 @@
 # Runs app-batch-gate.sh in a scratch org against a fake GitHub, with doubles
 # for the emulator, the feeds and every build: dev builds may go out while iOS
 # has no runner, main and good/ tags never move before app checks are green, no
-# target gets a commit twice or an older one over a newer one. The scenes run in
-# four lanes at once, each with its own org; pass a lane's number to run it alone.
+# target gets a commit twice or an older one over a newer one, and a newer green
+# commit takes over from one that waits for a runner. The scenes run in five
+# lanes at once, each with its own org; pass a lane's number to run it alone.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 if [ $# = 0 ]; then
     pids=() bad=0
-    for lane in 1 2 3 4; do bash "$0" "$lane" > "$tmp/$lane" 2>&1 & pids+=($!); done
-    for lane in 1 2 3 4; do wait "${pids[lane - 1]}" || bad=1; cat "$tmp/$lane"; done
+    for lane in 1 2 3 4 5; do bash "$0" "$lane" > "$tmp/$lane" 2>&1 & pids+=($!); done
+    for lane in 1 2 3 4 5; do wait "${pids[lane - 1]}" || bad=1; cat "$tmp/$lane"; done
     [ "$bad" = 0 ] || exit 1
     echo PASS
     exit 0
@@ -22,7 +23,7 @@ fail() { echo "FAIL: $scene: $*" >&2; sed 's/^/    /' "$tmp/out" >&2; failures=$
 
 export HOME=$tmp/home GIT_CONFIG_GLOBAL=$tmp/gitconfig GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 export GATE_WORKTREE=$tmp/gate/app GATE_EMULATOR_LOCK=$tmp/emulator.lock GATE_LOCK_ROOT=$tmp/locks GATE_LOG_ROOT=$tmp/logs
-export GATE_CI_POLL=0 PUT_OUT=$tmp/ledger STATE=$HOME/.local/state/viptv-kmp APP_REMOTE=$tmp/app.git
+export GATE_CI_POLL=0 GIT_NET_DELAY=0 PUT_OUT=$tmp/ledger STATE=$HOME/.local/state/viptv-kmp APP_REMOTE=$tmp/app.git
 unset GATE_BRANCH GATE_DRY_RUN GATE_CI_WAIT GATE_EARLY_DEV_BUILD
 org=$tmp/org agents=$tmp/org/scripts/agents
 mkdir -p "$HOME/.local/android-sdk/platform-tools" "$GATE_LOCK_ROOT" "$org/scripts" "$org/.kmp-dev" "$tmp/bin"
@@ -87,8 +88,9 @@ mkdir -p "$tmp/seed/tools"
 printf '#!/usr/bin/env bash\necho local-suite >> "$PUT_OUT"\nexit 1\n' > "$tmp/seed/tools/desktop-test-shards.sh"
 chmod +x "$tmp/seed/tools/desktop-test-shards.sh"
 git -C "$tmp/seed" add -A
-commit() { git -C "$tmp/seed" commit -q --allow-empty -m "$1" && git -C "$tmp/seed" rev-parse HEAD; }
-c0=$(commit c0) c1=$(commit c1) c2=$(commit c2)
+born=$(( $(date +%s) - 400 ))
+commit() { GIT_COMMITTER_DATE="@$((born + 100 * ${1#c})) +0000" git -C "$tmp/seed" commit -q --allow-empty -m "$1" && git -C "$tmp/seed" rev-parse HEAD; }
+c0=$(commit c0) c1=$(commit c1) c2=$(commit c2) c3=$(commit c3)
 git init -q --bare "$APP_REMOTE"
 git -C "$tmp/seed" remote add origin "$APP_REMOTE"
 git -C "$tmp/seed" push -q origin "$c0:refs/heads/main" "$c0:refs/heads/edge"
@@ -127,6 +129,17 @@ went_out() {
     [ "$(sort "$PUT_OUT")" = "$want" ] || fail "went out: $(sort "$PUT_OUT" | tr '\n' ';') expected: $(tr '\n' ';' <<< "$want")"
 }
 all="apk tv android-feed desktop-feed web"
+# went_out_in_order <sha...>: every target of the first, then every target of the next, main still at c0.
+went_out_in_order() {
+    local want
+    want=$(for sha in "$@"; do for t in $all; do echo "$t ${sha:0:12} main=${c0:0:12}"; done; done)
+    [ "$(cat "$PUT_OUT")" = "$want" ] || fail "went out: $(tr '\n' ';' < "$PUT_OUT") expected: $(tr '\n' ';' <<< "$want")"
+}
+# lands <sha> <id> <app checks> <ios>: the commands for `at` that merge a commit with these checks.
+lands() { echo "git -C $(printf %q "$tmp/seed") push -q origin $1:refs/heads/edge; fake_checks $*;"; }
+at_run() { at "$1" bash -c ". $(printf %q "$here/fake-github.sh"); $2"; }
+ended() { [ "$(sort -un "$FAKE_GITHUB/ended" 2>/dev/null | paste -sd,)" = "$1" ] || fail "ended runs $(paste -sd, "$FAKE_GITHUB/ended" 2>/dev/null), expected ${1:-none}"; }
+train=$GATE_LOCK_ROOT/viptv-train-app.pending
 
 case $1 in
 1)
@@ -320,6 +333,86 @@ SH
     [ -e "$tmp/fast/worktrees/gate-app/app/.git" ] || fail "the gate worktree is not on the fast disk"
     [ -L "$tmp/tmpwt/gate-app" ] || fail "the documented gate-app parent is not a symlink"
     [ "$(readlink -f "$tmp/tmpwt/gate-app")" = "$tmp/fast/worktrees/gate-app" ] || fail "the gate-app symlink points elsewhere"
+    ;;
+5)
+    # The held commit is read at lookups 1 and 2, its dev builds go out, and the wait starts at lookup 3.
+    for ios in behind lost running; do
+        scene "a newer green commit takes over ($ios): its dev builds go out, main waits for its iOS"
+        fake_checks "$c1" 10 no-ios queued
+        at_run 3 "$(lands "$c2" 20 no-ios "$ios")"
+        at_run 9 "fake_checks $c2 20 green green"
+        GATE_CI_WAIT=30 gate; exits 0; main_at "$c2"; tagged 1
+        says "no runner for ${c1:0:7}; moved to ${c2:0:7}"; says "GREEN ${c2:0:7} tagged"
+        went_out_in_order "$c1" "$c2"; ended 11
+    done
+
+    scene "a newer commit without a verdict in time: its dev builds are out, main stays"
+    fake_checks "$c1" 10 no-ios queued
+    at_run 3 "$(lands "$c2" 20 no-ios queued)"
+    GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; tagged 0; went_out_in_order "$c1" "$c2"
+    says "^gate edge ${c2:0:7}: no verdict yet"
+
+    scene "a newer commit whose iOS then fails is RED, main stays"
+    fake_checks "$c1" 10 no-ios queued
+    at_run 3 "$(lands "$c2" 20 no-ios queued)"
+    at_run 9 "fake_checks $c2 20 no-ios red"
+    GATE_CI_WAIT=30 gate; exits 1; main_at "$c0"; tagged 0; went_out_in_order "$c1" "$c2"; says "^RED ${c2:0:7}"
+
+    for app in job-left job-red red cancelled; do
+        scene "a newer commit that is not green ($app) does not end the wait"
+        fake_checks "$c1" 10 no-ios queued
+        at_run 3 "$(lands "$c2" 20 "$app" behind)"
+        at_run 9 "fake_checks $c1 10 no-ios green"
+        GATE_CI_WAIT=30 gate; exits 0; main_at "$c1"; tagged 1; went_out_in_order "$c1"; ended ""
+    done
+
+    scene "an iOS run that got a runner is not given up for a newer green commit"
+    fake_checks "$c1" 10 no-ios queued
+    at_run 3 "$(lands "$c2" 20 no-ios queued) fake_checks $c1 10 no-ios running"
+    at_run 7 "fake_checks $c1 10 no-ios green"
+    GATE_CI_WAIT=30 gate; exits 0; main_at "$c1"; tagged 1; went_out_in_order "$c1"; ended ""
+
+    scene "steady merges: the commit whose iOS run has a runner is taken and kept"
+    fake_checks "$c1" 10 no-ios queued
+    at_run 3 "$(lands "$c2" 20 no-ios running)"
+    at_run 9 "$(lands "$c3" 30 no-ios behind)"
+    at_run 13 "fake_checks $c2 20 no-ios green"
+    GATE_CI_WAIT=30 gate; exits 0; main_at "$c2"; tagged 1; went_out_in_order "$c1" "$c2"; ended 11
+
+    scene "a move covers the trains whose merges it contains, not a later one"
+    fake_checks "$c1" 10 no-ios queued
+    at_run 3 "$(lands "$c2" 20 no-ios queued) touch $(printf %q "$train.app-1")"
+    at_run 9 "fake_checks $c2 20 green green; $(lands "$c3" 30 job-left behind) touch $(printf %q "$train.app-2")"
+    GATE_CI_WAIT=30 gate; exits 0; main_at "$c2"
+    [ ! -e "$train.app-1" ] || fail "the covered train still waits for a gate of its own"
+    [ -e "$train.app-2" ] || fail "a train merged after the move lost its gate"
+    says 'covers the waiting trains app-1$'
+    rm -f "$train".*
+
+    scene "a move to a commit before edge's newest covers only the trains up to it"
+    fake_checks "$c1" 10 no-ios queued
+    at_run 3 "$(lands "$c2" 20 no-ios queued) $(lands "$c3" 30 job-left behind) touch -d @$((born + 250)) $(printf %q "$train.app-1"); touch -d @$((born + 350)) $(printf %q "$train.app-2")"
+    GATE_CI_WAIT=0 gate; exits 5; went_out_in_order "$c1" "$c2"
+    [ ! -e "$train.app-1" ] || fail "the covered train still waits for a gate of its own"
+    [ -e "$train.app-2" ] || fail "the train of the newest commit lost its gate"
+    rm -f "$train".*
+
+    scene "without a move no waiting train is covered"
+    fake_checks "$c1" 10 green green
+    touch "$train.app-1"
+    gate; exits 0; [ -e "$train.app-1" ] || fail "a gate that did not move covered a train"
+    rm -f "$train".*
+
+    scene "dropped Git connections do not stop a green commit"
+    . "$here/fake-git.sh"
+    fake_git "$tmp/bin"
+    dropped="fatal: unable to access 'https://github.com/viptv-org/app.git/': SSL connection timeout"
+    git_fails fetch before "$dropped"; git_fails submodule before "$dropped"
+    git_fails push after "$dropped"; git_fails push before "$dropped"
+    fake_checks "$c1" 10 green green
+    gate; exits 0; main_at "$c1"; tagged 1; says "GREEN ${c1:0:7} tagged"
+    [ -z "$(cat "$FAKE_GIT"/fail-*)" ] || fail "a planned failure was not reached"
+    rm "$tmp/bin/git"
     ;;
 *) echo "no lane $1" >&2; exit 2 ;;
 esac

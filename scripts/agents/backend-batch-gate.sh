@@ -20,6 +20,7 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/worktree-disk.sh"
 . "$here/lib/gate-run.sh"
 . "$here/lib/gate-ci.sh"
+gate_ci_covered() { gate_covers backend "$1"; }
 branch=${GATE_BRANCH:-edge}
 if [ -n "${GATE_WORKTREE:-}" ]; then wt=$GATE_WORKTREE
 else
@@ -31,7 +32,7 @@ release_dev() {
     "$WS_ROOT/scripts/agents/dev-gateway.sh" release "$wt" 8>&- || { echo "DEV HELD ${sha:0:7}: main promoted, dev not updated"; exit 6; }
     exit 0
 }
-cd "$ORG_ROOT/backend" && git fetch -q origin || exit 2
+cd "$ORG_ROOT/backend" && git_net fetch -q origin || exit 2
 if [ -d "$wt" ]; then git -C "$wt" checkout -q --detach "origin/$branch" || exit 2
 else mkdir -p "$(dirname "$wt")" && git worktree add -q --detach "$wt" "origin/$branch" || exit 2; fi
 cd "$wt"; sha=$(git rev-parse HEAD); rev=${sha:0:7}

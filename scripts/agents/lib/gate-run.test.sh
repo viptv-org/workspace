@@ -77,12 +77,25 @@ unlocked=$?
 [ "$(find "$tmp/logs/app" -mindepth 1 -maxdepth 1 -type d | wc -l)" = 3 ] ||
     fail "gate_logs without the lock still made a directory: $(find "$tmp/logs/app" -mindepth 1 -maxdepth 1 -type d)"
 
+echo "a move covers the trains that were waiting by then:"
+at=$(( $(date +%s) - 100 ))
+for train in app.app-1:-60 app.app-2:0 app.app-3:1 backend.backend-1:-60; do
+    marker=${train%:*}
+    touch -d "@$(( at + ${train##*:} ))" "$GATE_LOCK_ROOT/viptv-train-${marker%%.*}.pending.${marker#*.}"
+done
+covered=$(bash -c '. "$1/gate-run.sh"; gate_covers app "$2"; gate_covers app "$2"' _ "$here" "$at" 2>&1)
+left=$(cd "$GATE_LOCK_ROOT" && ls -d viptv-train-* | tr '\n' ' ')
+[ "$left" = "viptv-train-app.pending.app-3 viptv-train-backend.pending.backend-1 " ] || fail "trains left waiting: $left"
+[ "$(tr ' ' '\n' <<< "$covered" | grep -c '^app-[12]$')" = 2 ] || fail "the covered trains are not named: $covered"
+echo "  $covered"
+
 echo "every gate uses the shared setup:"
 for gate in "$here"/../*-batch-gate.sh; do
     name=$(basename "$gate")
     grep -q 'lib/gate-run.sh' "$gate" || fail "$name does not source lib/gate-run.sh"
     grep -q 'gate_lock ' "$gate" || fail "$name does not take its repo's lock"
     grep -q 'gate_logs ' "$gate" || fail "$name does not use a per-run log directory"
+    grep -q 'gate_ci_covered() { gate_covers ' "$gate" || fail "$name does not tell waiting trains what a move covers"
     fixed=$(grep -nE '>[[:space:]]*"?/tmp/[^"]*\.log' "$gate")
     [ -z "$fixed" ] || fail "$name writes a fixed log path: $fixed"
 done

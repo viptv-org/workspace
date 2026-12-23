@@ -69,8 +69,9 @@ maintainer's issues. In `app` and `backend`, PRs merge into `edge` once their
 GitHub Actions check is green; the batch gate tests `edge` and promotes green
 commits to `main`, so `main` always builds. When only the iOS simulator run is
 left and GitHub has no macOS runner for it, the app gate puts out the dev builds
-(TV emulator, Android and desktop feeds, web) first; `main` and the `good/` tag
-still wait for iOS. Subagents read `docs/agents/work-brief.md`.
+(TV emulator, Android and desktop feeds, web) first, and moves on to a newer green
+commit when there is one; `main` and the `good/` tag still wait for iOS. Subagents
+read `docs/agents/work-brief.md`.
 
 ## Comments and docs
 

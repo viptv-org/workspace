@@ -19,6 +19,11 @@
 # went out is RED, names where they stay, and the next gate covers the fix; a
 # commit whose dev builds went out this way never falls back to the local suite.
 # An iOS run that started, failed or was cancelled gets no early dev build.
+# While the iOS run still has no runner, a newer edge commit that contains this one
+# takes over as soon as its own other checks are green: its dev builds go out, the
+# gate goes on with it, and the merge trains it covers start no gate of their own
+# (lib/gate-ci.sh, lib/gate-run.sh). A newer commit that is red or unfinished
+# doesn't end the wait, and an iOS run that has a runner is never given up.
 # App checks that failed only for want of an iOS result are green once iOS passed.
 # Until then the gate waits, re-queues the iOS run when GitHub had no runner for
 # it, and ends without a verdict when the time is up: exit 5 with what is missing.
@@ -43,9 +48,10 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/gate-ci.sh"
 . "$here/lib/dev-builds.sh" || exit 2
 gate_ci_checkout() {
-    git -C "$1" checkout -q --detach "$3" && git -C "$1" submodule update -q --init native/core
+    git -C "$1" checkout -q --detach "$3" && git_net -C "$1" submodule update -q --init native/core
 }
 gate_ci_target() { gate_note "$1"; }
+gate_ci_covered() { gate_covers app "$1"; }
 app=$ORG_ROOT/app
 branch=${GATE_BRANCH:-edge}
 if [ -n "${GATE_WORKTREE:-}" ]; then wt=$GATE_WORKTREE
@@ -58,10 +64,10 @@ GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator ru
 [ "${GATE_EARLY_DEV_BUILD:-1}" != 0 ] || GATE_CI_SEEN=all
 gate_lock app || exit
 [ -n "${GATE_DRY_RUN:-}" ] || { trap 'gate_note idle' EXIT; gate_note choosing; }
-git -C "$app" fetch -q origin || exit 2
+git_net -C "$app" fetch -q origin || exit 2
 if [ -d "$wt" ]; then git -C "$wt" checkout -q --detach "origin/$branch" || exit 2
 else mkdir -p "$(dirname "$wt")" && git -C "$app" worktree add -q --detach "$wt" "origin/$branch" || exit 2; fi
-cd "$wt" && git submodule update -q --init native/core || exit 2
+cd "$wt" && git_net submodule update -q --init native/core || exit 2
 [ -f local.properties ] || cp "$app/local.properties" local.properties || exit 2
 sha=$(git rev-parse HEAD); rev=${sha:0:7}
 if [ -n "${GATE_DRY_RUN:-}" ]; then
@@ -161,7 +167,9 @@ while :; do
     sha=$GATE_CI_SHA
     rev=${sha:0:7}
     [ "$GATE_CI" = waiting ] || break
-    echo "gate $branch $rev: iOS still pending, no macOS runner yet; every other check is green ($GATE_CI_URL). Dev builds go out now, main waits for iOS"
+    mac="no macOS runner yet"
+    [ "$GATE_CI_SCARCE_STATE" != running ] || mac="it runs on a Mac now"
+    echo "gate $branch $rev: iOS still pending, $mac; every other check is green ($GATE_CI_URL). Dev builds go out now, main waits for iOS"
     prepare_run
     build_apk
     dev_build_done before-ios "$sha" || exit 2
@@ -207,6 +215,6 @@ else
 fi
 build_apk
 n=$(( $(git tag -l "good/$(date -u +%F)-*" | wc -l) + 1 )); tag=good/$(date -u +%F)-$n
-git tag -a $tag -m "Green batch: $passed and APK passed at $rev" "$sha" && git push -q origin $tag && echo "GREEN $rev tagged $tag"
+git tag -a $tag -m "Green batch: $passed and APK passed at $rev" "$sha" && git_push origin "refs/tags/$tag:refs/tags/$tag" && echo "GREEN $rev tagged $tag"
 "$WS_ROOT/scripts/agents/promote.sh" app "$sha" "$tag" || echo "Promote failed: main not moved"
 dev_builds

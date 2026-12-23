@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs merge-pr.sh in a scratch org against a fake gh: an app merge into edge ends
 # the unfinished runs of older edge commits, never those of the merged commit or
-# of the commit the app gate noted, and nothing while that commit isn't known.
+# of the commit the app gate noted, nor of a commit whose iOS run has a runner, and
+# nothing while the gate's commit isn't known.
 # A PR whose full check hasn't passed is not merged.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -39,6 +40,10 @@ case "$*" in
 "pr checks "*) cat "$FAKE/checks" ;;
 "run list "*) echo '[]' ;;
 "api -X PUT "*/merge*) [ ! -e "$FAKE/refuse" ] || { echo 'HTTP 409'; exit 1; }; echo "true $(cat "$FAKE/merged")" ;;
+"api "*/jobs*) id=${2%/jobs*}; id=${id##*/}
+    [ "$(cat "$FAKE/on-runner" 2>/dev/null)" != unreadable ] || exit 1
+    runner=0; ! grep -qx "$id" "$FAKE/on-runner" 2>/dev/null || runner=7
+    jq -n --argjson runner "$runner" '{jobs: [{runner_id: 0, steps: []}, {runner_id: $runner, steps: []}]}' | jq -r "$4" ;;
 */force-cancel*) id=${2%/force-cancel}; echo "${id##*/}" >> "$FAKE/ended" ;;
 "api "*'?branch='*) [ ! -e "$FAKE/unreadable" ] || exit 1; jq -r "$4" "$FAKE/runs" ;;
 *) echo "fake gh: unsupported call: $*" >&2; exit 1 ;;
@@ -74,6 +79,14 @@ merges "the gate tests the oldest commit" app edge "$c3" "$c1" "20 21"
 merges "the gate tests a commit in the middle" app edge "$c3" "$c2" "10 11"
 merges "the gate tests the merged commit" app edge "$c3" "$c3" "10 11 20 21"
 merges "the gate already tests a newer commit" app edge "$c3" "$c4" "10 11 20 21"
+echo 11 > "$FAKE/on-runner"
+merges "iOS of an older commit has a runner" app edge "$c3" idle "20 21"
+merges "iOS of an older commit has a runner while the gate tests another" app edge "$c3" "$c2" ""
+echo 20 > "$FAKE/on-runner"
+merges "another workflow having a runner spares nothing" app edge "$c3" idle "10 11 20 21"
+echo unreadable > "$FAKE/on-runner"
+merges "GitHub does not say whether iOS has a runner" app edge "$c3" idle ""
+rm "$FAKE/on-runner"
 merges "the gate is choosing" app edge "$c3" choosing ""
 merges "no gate ever noted a commit" app edge "$c3" - ""
 merges "a merge into main" app main "$c3" idle ""

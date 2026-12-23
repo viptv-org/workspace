@@ -9,13 +9,14 @@
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
+. "$here/lib/git-net.sh"
 dry=0; [ "${1:-}" = --dry-run ] && dry=1
 launches=${GATE_LAUNCH_ROOT:-/tmp/viptv-gate-launch}
 mkdir -p "$launches"
 
 echo "queue-check $(date -u +%FT%TZ)"
 for repo in app backend; do
-    git -C "$ORG_ROOT/$repo" fetch -q origin || { echo "gate $repo: fetch failed"; continue; }
+    git_net -C "$ORG_ROOT/$repo" fetch -q origin || { echo "gate $repo: fetch failed"; continue; }
     ahead=$(git -C "$ORG_ROOT/$repo" rev-list --count origin/main..origin/edge)
     rev=$(git -C "$ORG_ROOT/$repo" rev-parse --short=7 origin/edge)
     log=$launches/$repo.log
