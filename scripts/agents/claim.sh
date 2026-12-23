@@ -5,15 +5,15 @@ set -euo pipefail
 repo=$1 n=$2 branch=$3
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
-# Backend tests break inside the workspace (Zeron port probes), so it lives in /tmp.
-if [ "$repo" = backend ]; then wt=/tmp/viptv-wt/backend-$n/backend; mkdir -p "/tmp/viptv-wt/backend-$n"
-elif [ "$repo" = workspace ]; then wt=$ORG_ROOT/.worktrees/workspace-$n/workspace
-else wt=$ORG_ROOT/.worktrees/$repo-$n/$repo; fi
+. "$here/lib/worktree-disk.sh"
+wt=$(worktree_path "$repo" "$n")
+link=$(worktree_link "$repo" "$n")
 repo_dir=$ORG_ROOT/$repo; [ "$repo" = workspace ] && repo_dir=$WS_ROOT
 me=$(gh api user -q .login)
 others=$(gh issue view "$n" -R "viptv-org/$repo" --json assignees -q "[.assignees[].login | select(. != \"$me\")] | join(\",\")")
 [ -z "$others" ] || { echo "$repo#$n is already claimed by $others; not claiming" >&2; exit 3; }
 [ ! -e "$wt/.git" ] || { echo "$repo#$n already has a worktree at $wt ($(git -C "$wt" branch --show-current)); not claiming" >&2; exit 3; }
+mkdir -p -- "$(dirname -- "$wt")"
 cd "$repo_dir"
 git fetch -q origin
 # app and backend take unbuilt merges on edge; the batch gate promotes green edge to main.
@@ -23,6 +23,12 @@ if ! gh issue develop "$n" -R "viptv-org/$repo" --name "$branch" --base "$base" 
     mkdir -p -- "$(dirname "$wt")"
     git worktree add -q -b "$branch" "$wt" "origin/$base" || { echo "fallback worktree add failed" >&2; exit 1; }
     git -C "$wt" push -q -u origin "$branch" || { echo "fallback push failed" >&2; exit 1; }
+fi
+if [ "$link" != "$(dirname -- "$wt")" ]; then
+    [ -L "$link" ] && rm -f -- "$link"
+    [ ! -e "$link" ] || { echo "$link exists and is not a symlink; not claiming" >&2; exit 3; }
+    mkdir -p -- "$(dirname -- "$link")"
+    ln -s -- "$(dirname -- "$wt")" "$link"
 fi
 gh issue edit "$n" -R "viptv-org/$repo" --add-assignee @me >/dev/null
 gh issue comment "$n" -R "viptv-org/$repo" --body "Claimed by /work; branch $branch." >/dev/null

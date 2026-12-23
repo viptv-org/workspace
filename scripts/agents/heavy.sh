@@ -10,8 +10,22 @@
 # With CARGO_TARGET_DIR set to the shared VIPTV_SHARED_TARGET, the command runs
 # under that dir's lock, and a switch of worktree first touches the worktree's
 # .rs and Cargo.toml files: cargo's fingerprints ignore the worktree path.
+# With a fast disk configured (lib/worktree-disk.sh), the command gets TMPDIR on
+# it and JVMs get java.io.tmpdir there, which ignores TMPDIR.
 # Usage: scripts/agents/heavy.sh ./gradlew --max-workers=1 :composeApp:desktopTest
 set -u
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+. "$here/lib/root.sh"
+. "$here/lib/worktree-disk.sh"
+if disk=$(fast_disk); then
+    TMPDIR=${TMPDIR:-$disk/tmp}
+    export TMPDIR
+    mkdir -p -- "$TMPDIR"
+    case ${JAVA_TOOL_OPTIONS:-} in
+        *-Djava.io.tmpdir=*) ;;
+        *) export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Djava.io.tmpdir=$TMPDIR" ;;
+    esac
+fi
 dir=${VIPTV_HEAVY_LOCK_DIR:-/tmp}
 slots=${VIPTV_HEAVY_SLOTS:-$(cat "$dir/viptv-heavy-slots" 2>/dev/null || echo 3)}
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(cat "$dir/viptv-cargo-jobs" 2>/dev/null || echo 8)}

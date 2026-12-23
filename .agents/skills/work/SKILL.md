@@ -100,7 +100,10 @@ It creates the linked branch and worktree, assigns you, comments the claim,
 and bootstraps `app` worktrees (`local.properties`, `native/core`). The
 worktree is `.worktrees/<repo>-<n>/<repo>`, except `backend`, which uses
 `/tmp/viptv-wt/backend-<n>/backend`: Zeron probes new localhost ports
-inside the workspace and breaks backend tests.
+inside the workspace and breaks backend tests. With `VIPTV_FAST_DISK` set (or
+`<org>/.local-fast-disk` holding its path), the worktree itself lives in
+`<disk>/worktrees/<repo>-<n>/<repo>` and the path above is a symlink to it;
+`heavy.sh` then builds with `TMPDIR` and `java.io.tmpdir` in `<disk>/tmp`.
 
 ## 4. Dispatch one subagent per issue
 
