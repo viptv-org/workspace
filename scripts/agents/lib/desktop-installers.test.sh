@@ -57,6 +57,7 @@ api:runs/*/jobs\?*) cat "$FAKE/jobs-$id" ;;
 api:runs/*/artifacts\?*) jq -s '{artifacts: .}' "$FAKE/artifacts-$id" ;;
 api:artifacts/*/zip)
     sleep "${FAKE_DOWNLOAD_SECONDS:-0}"
+    [ ! -x "$FAKE/while-downloading" ] || "$FAKE/while-downloading"
     [ ! -e "$FAKE/cut-$id" ] || { head -c 300 "$FAKE/zip-$id"; exit "$(cat "$FAKE/cut-$id")"; }
     cat "$FAKE/zip-$id" ;;
 *) echo "fake gh: unsupported call: $*" >&2; exit 1 ;;
@@ -97,29 +98,37 @@ for stale in sorted(glob.glob(os.path.join(args.feed_dir, "viptv-*")), key=versi
 PY
 
 seed=$tmp/seed
+commits() {
+    local n
+    for n in $(seq "$1" "$2"); do
+        printf 'commit refs/heads/main\ncommitter t <t@example.invalid> %s +0000\ndata %s\n%s\n' $((1700000000 + n)) ${#n} "$n"
+        [ "$n" != "$1" ] || printf 'from refs/heads/main^0\n'
+    done | git -C "$seed" fast-import --quiet
+}
 git init -q "$seed"
 mkdir "$seed/tools" && cp "${PUBLISH_TOOL:-$tmp/tool.py}" "$seed/tools/publish_desktop_update.py"
 git -C "$seed" add -A && git -C "$seed" commit -qm 1
-for n in $(seq 2 20); do git -C "$seed" commit -q --allow-empty -m "$n"; done
+commits 2 20
 git clone -q --bare "$seed" "$tmp/app.git"
 git clone -q "$tmp/app.git" "$org/app"
 git -C "$seed" remote add origin "$tmp/app.git"
-for n in 21 22; do git -C "$seed" commit -q --allow-empty -m "$n"; done
+commits 21 22
 git -C "$seed" push -q origin main
 
 sha_of() { git -C "$seed" rev-parse "main~$((22 - $1))"; }
 
-# artifact <run> <os> <commit count in the installer> <short sha>
+# artifact <run> <os> <commit count in the installer> <short sha>; PACKAGED_CODE,
+# PACKAGED_NAME and PACKAGED_FILE replace one of its version fields.
 artifact() {
     local run=$1 os=$2 count=$3 short=$4 id=$1${#2} box cfg kind
     box=$(mktemp -d)
     case $os in
-        windows-latest) kind=msi cfg=app/VIPTV/app installer=VIPTV-0.1.$count.msi ;;
-        macos-15) kind=dmg cfg=app/VIPTV.app/Contents/app installer=VIPTV-1.0.$count.dmg ;;
+        windows-latest) kind=msi cfg=app/VIPTV/app installer=VIPTV-0.1.${PACKAGED_FILE:-$count}.msi ;;
+        macos-15) kind=dmg cfg=app/VIPTV.app/Contents/app installer=VIPTV-1.0.${PACKAGED_FILE:-$count}.dmg ;;
     esac
     mkdir -p "$box/$cfg" "$box/$kind"
-    printf '[JavaOptions]\r\njava-options=-Dviptv.version.code=%s\r\njava-options=-Dviptv.version.name=0.1.%s+%s\r\n' \
-        $((1000 + count)) "$count" "$short" > "$box/$cfg/VIPTV.cfg"
+    printf '[JavaOptions]\r\njava-options=-Dviptv.version.code=%s\r\njava-options=-Dviptv.version.name=%s\r\n' \
+        "${PACKAGED_CODE:-$((1000 + count))}" "${PACKAGED_NAME:-0.1.$count+$short}" > "$box/$cfg/VIPTV.cfg"
     { echo "$kind of run $run"; head -c 2000 /dev/urandom; } > "$box/$kind/$installer"
     echo log > "$box/$kind/jpackage.log"
     rm -f "$FAKE/zip-$id"
@@ -296,6 +305,16 @@ build 102 11 success success
 publish
 expect 11 11
 
+for field in PACKAGED_CODE=1001 PACKAGED_NAME=0.1.1+$(sha_of 10 | cut -c1-7) PACKAGED_NAME=0.1.10+0000000 PACKAGED_NAME=0.1.10 PACKAGED_FILE=1; do
+    begin "only $field is wrong"
+    export "${field?}"
+    build 100 10 success success
+    unset "${field%%=*}"
+    publish
+    [ $code = 1 ] || fail "exit $code"
+    expect none none
+done
+
 begin "artifact expired or without a digest"
 build 100 10 success success
 build 101 11 success success
@@ -346,6 +365,15 @@ wait $one || fail "the first copy failed: $(cat "$tmp/one")"
 wait $two || fail "the second copy failed: $(cat "$tmp/two")"
 expect 10 10
 [ "$(downloads)" = 2 ] || fail "$(downloads) downloads for two feeds"
+
+begin "newer version published during the download"
+build 100 10 success failure
+feed=$state/web/updates/desktop/windows-x64
+printf '#!/bin/sh\nmkdir -p %s && echo "{\\"version_code\\": 1015}" > %s/update.json\n' "$feed" "$feed" > "$FAKE/while-downloading"
+chmod +x "$FAKE/while-downloading"
+publish
+[ $code = 0 ] || fail "exit $code"
+[ "$(jq .version_code "$feed/update.json")" = 1015 ] || fail "the feed went back to $(jq .version_code "$feed/update.json")"
 
 begin "web root being staged"
 build 100 10 success success

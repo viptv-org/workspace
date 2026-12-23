@@ -96,6 +96,8 @@ publish_build() {
     local box=$work/$slug name= refusal= id digest
     read -r id digest <<< "$artifact"
     mkdir -p "$box/tool" || return 1
+    git -C "$app" show "$sha:tools/publish_desktop_update.py" > "$box/tool/publish_desktop_update.py" ||
+        { note "could not read the publish tool of $code"; return 1; }
     if ! timeout 900 gh api "repos/$repo/actions/artifacts/$id/zip" > "$box/artifact.zip" ||
         [ "sha256:$(sha256sum < "$box/artifact.zip" | cut -d' ' -f1)" != "$digest" ]; then
         note "the download of $code from run $run is incomplete"
@@ -111,7 +113,6 @@ publish_build() {
         note "would publish $name ($code, $(($(stat -c %s "$box/installer.$kind") / 1000000)) MB) from run $run over $(desktop_feed_code "$slug")"
         return 0
     fi
-    git -C "$app" show "$sha:tools/publish_desktop_update.py" > "$box/tool/publish_desktop_update.py" || return 1
     (
         desktop_feed_lock && published=$(desktop_feed_code "$slug") || exit 1
         [ "$code" -gt "$published" ] || exit 0
