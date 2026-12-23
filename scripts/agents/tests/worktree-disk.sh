@@ -318,7 +318,7 @@ done
 
 # --- a real old worktree stays where it is for every gate/web-sync name
 setup
-rm -rf "$tmp/tmpwt"
+rm -rf "$tmp/tmpwt" "$tmp/fast"
 mkdir -p "$tmp/fast"
 export VIPTV_FAST_DISK=$tmp/fast
 for spec in "gate-app app" "gate-backend backend" "web-sync app"; do
@@ -330,6 +330,23 @@ for spec in "gate-app app" "gate-backend backend" "web-sync app"; do
     check '[ ! -L "$tmp/tmpwt/$name" ]' "old shared worktree: $name documented parent is untouched"
     check '[ ! -e "$tmp/fast/worktrees/$name" ]' "old shared worktree: $name creates no fast-disk folder"
 done
+
+# --- concurrent starts race on the symlink without nesting a link inside the fast folder
+setup
+rm -rf "$tmp/tmpwt" "$tmp/fast"
+mkdir -p "$tmp/fast"
+export VIPTV_FAST_DISK=$tmp/fast
+for i in 1 2 3 4 5 6 7 8; do
+    ( . "$agents/lib/worktree-disk.sh"; shared_worktree_path gate-app app > "$tmp/race-$i" ) &
+done
+wait
+race_ok=1
+for i in 1 2 3 4 5 6 7 8; do
+    [ "$(cat "$tmp/race-$i")" = "$tmp/fast/worktrees/gate-app/app" ] || race_ok=0
+done
+check '[ "$race_ok" = 1 ]' "race shared: every start picks the fast-disk path"
+check '[ -L "$tmp/tmpwt/gate-app" ] && [ "$(readlink -f "$tmp/tmpwt/gate-app")" = "$tmp/fast/worktrees/gate-app" ]' "race shared: the documented parent links to the fast parent"
+check '[ ! -L "$tmp/fast/worktrees/gate-app/gate-app" ] && [ ! -e "$tmp/fast/worktrees/gate-app/gate-app" ]' "race shared: no link is created inside the fast-disk folder"
 
 # --- remove_agent_worktree never removes a gate or web-sync worktree
 setup

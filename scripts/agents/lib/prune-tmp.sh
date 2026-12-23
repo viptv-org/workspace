@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Prune top-level entries in <fast disk>/tmp older than 3 days by the newest
-# mtime inside them, owned by the current user and open by no process. A
-# symlink is checked and removed by itself, never followed; unreadable or
+# mtime or ctime inside them, owned by the current user, holding no socket or
+# fifo and not referenced by any process. The open paths are snapshotted once
+# after selection; an empty or unavailable snapshot deletes nothing. Symlinks
+# are checked and removed by themselves, never followed; unreadable or
 # unverifiable entries stay. Without lsof or fuser nothing is pruned.
 #
-# Overrides for tests: PRUNE_TMP_UID (default current uid), VIPTV_FAST_DISK and
-# VIPTV_FAST_DISK_FILE as in worktree-disk.sh.
+# Overrides for tests: PRUNE_TMP_NOW (default current epoch), PRUNE_TMP_UID
+# (default current uid), VIPTV_FAST_DISK and VIPTV_FAST_DISK_FILE as in
+# worktree-disk.sh.
 
 prune_tmp_root() {
     local disk tmp_dir
@@ -21,97 +24,108 @@ prune_tmp_root() {
 }
 
 entry_old_enough() {
-    local entry=$1 cutoff=$2 newer
-    newer=$(find -P "$entry" -newermt "@$cutoff" -print -quit 2>/dev/null) || return 1
-    [ -z "$newer" ]
+    local entry=$1 cutoff=$2 hit
+    hit=$(find -P "$entry" \( -newermt "@$cutoff" -o -newerct "@$cutoff" -o -type s -o -type p \) -print -quit 2>/dev/null) || return 1
+    [ -z "$hit" ]
 }
 
-proc_references_path() {
-    local path=$1
-    {
-        cat /proc/[0-9]*/maps 2>/dev/null
-        find -P /proc -mindepth 3 -maxdepth 3 -path '/proc/[0-9]*/fd/*' -type l -printf '%l\n' 2>/dev/null
-    } | awk -v p="$path" '
-        function matches(line,   i, c) {
-            while (1) {
-                i = index(line, p)
-                if (i == 0) return 0
-                c = substr(line, i + length(p), 1)
-                if (c == "" || c == "/" || c == " " || c == "\t") return 1
-                line = substr(line, i + length(p))
-            }
-        }
-        matches($0) { found = 1; exit }
-        END { exit(found ? 0 : 1) }
-    '
-}
-
-entry_in_use() {
-    local entry=$1 out
-    if command -v lsof >/dev/null 2>&1; then
-        if [ -d "$entry" ] && [ ! -L "$entry" ]; then
-            out=$(lsof -t +D "$entry" 2>/dev/null) || true
-        else
-            out=$(lsof -t "$entry" 2>/dev/null) || true
-        fi
-        [ -z "$out" ] || return 0
-    fi
-    if command -v fuser >/dev/null 2>&1; then
-        fuser -s "$entry" >/dev/null 2>&1 && return 0
-    fi
-    proc_references_path "$entry"
-}
-
-entry_size() {
-    local entry=$1 k
-    if [ -d "$entry" ] && [ ! -L "$entry" ]; then
-        k=$(du -sk -- "$entry" 2>/dev/null | cut -f1) || return 1
-        [ -n "$k" ] || return 1
-        printf '%s\n' "$((k * 1024))"
+human_size() {
+    local b=$1
+    if [ "$b" -ge 1073741824 ]; then
+        size_text="$((b / 1073741824))G"
+    elif [ "$b" -ge 1048576 ]; then
+        size_text="$((b / 1048576))M"
+    elif [ "$b" -ge 1024 ]; then
+        size_text="$((b / 1024))K"
     else
-        stat -c %s -- "$entry" 2>/dev/null
+        size_text="${b}B"
     fi
 }
 
-freed_bytes() {
-    numfmt --to=iec "$1" 2>/dev/null || printf '%s\n' "$1"
+snapshot_under() {
+    local prefix=$1 snap
+    command -v find >/dev/null 2>&1 || return 1
+    command -v awk >/dev/null 2>&1 || return 1
+    [ -d /proc ] && [ -r /proc ] || return 1
+    snap=$(
+        {
+            find -P /proc -mindepth 2 -maxdepth 2 -path '/proc/[0-9]*/maps' -type f -readable -exec cat {} + 2>/dev/null
+            find -P /proc -maxdepth 3 \( -path '/proc/[0-9]*/cwd' -o -path '/proc/[0-9]*/root' -o -path '/proc/[0-9]*/fd/*' \) -type l -printf '%l\n' 2>/dev/null
+        } | awk -v p="$prefix/" '
+            { seen = 1; if (index($0, p) > 0) print $0 " " }
+            END { exit(seen ? 0 : 1) }
+        '
+    ) || return 1
+    printf '%s\n' "$snap"
 }
 
 prune_tmp() {
     local tmp_dir
     tmp_dir=$(prune_tmp_root) || return 0
+    local uid=${PRUNE_TMP_UID:-$(id -u)}
+    local now cutoff tmp_dev
+    now=${PRUNE_TMP_NOW:-$(date +%s)}
+    case $now in ''|*[!0-9]*) now=$(date +%s) ;; esac
+    cutoff=$((now - 3 * 86400))
+    tmp_dev=$(stat -c %d -- "$tmp_dir" 2>/dev/null) || return 0
+    local -a candidates=()
+    local record owner dev type entry size_text
+    while IFS= read -r -d '' record; do
+        owner=${record%% *}; record=${record#* }
+        dev=${record%% *}; record=${record#* }
+        type=${record%% *}; entry=${record#* }
+        [ "$owner" = "$uid" ] || continue
+        case $type in
+            l) ;;
+            d)
+                [ -r "$entry" ] && [ -x "$entry" ] || continue
+                [ "$dev" = "$tmp_dev" ] || continue
+                ;;
+            f)
+                [ -r "$entry" ] || continue
+                ;;
+            *) continue ;;
+        esac
+        entry_old_enough "$entry" "$cutoff" || continue
+        candidates+=("$entry")
+    done < <(find -P "$tmp_dir" -mindepth 1 -maxdepth 1 -printf '%U %D %y %p\0' 2>/dev/null)
+    if [ "${#candidates[@]}" = 0 ]; then
+        human_size 0
+        echo "prune-tmp: total freed $size_text"
+        return 0
+    fi
     if ! command -v lsof >/dev/null 2>&1 && ! command -v fuser >/dev/null 2>&1; then
         echo "prune-tmp: neither lsof nor fuser is available; pruning nothing" >&2
         return 0
     fi
-    local uid=${PRUNE_TMP_UID:-$(id -u)}
-    local now cutoff saved tmp_dev
-    now=$(date +%s)
-    cutoff=$((now - 3 * 86400))
-    tmp_dev=$(stat -c %d -- "$tmp_dir" 2>/dev/null) || return 0
-    local -a entries=()
-    saved=$(shopt -p nullglob dotglob)
-    shopt -s nullglob dotglob
-    entries=("$tmp_dir"/*)
-    eval "$saved"
-    local entry name owner size total=0
-    for entry in "${entries[@]}"; do
-        [ "$entry" != "$tmp_dir" ] || continue
-        owner=$(stat -c %u -- "$entry" 2>/dev/null) || continue
-        [ "$owner" = "$uid" ] || continue
-        if [ -L "$entry" ]; then
-            :
-        elif [ -d "$entry" ]; then
-            [ -r "$entry" ] && [ -x "$entry" ] || continue
-            [ "$(stat -c %d -- "$entry" 2>/dev/null)" = "$tmp_dev" ] || continue
-        elif [ -f "$entry" ]; then
-            [ -r "$entry" ] || continue
-        else
-            continue
-        fi
-        entry_old_enough "$entry" "$cutoff" || continue
-        entry_in_use "$entry" && continue
-        size=$(entry_size "$entry") || continue
+    local -A sizes=()
+    local raw k p
+    raw=$(du -sk -- "${candidates[@]}" 2>/dev/null) || true
+    while IFS=$'\t' read -r k p; do
+        case $k in ''|*[!0-9]*) continue ;; esac
+        sizes["$p"]=$((k * 1024))
+    done <<< "$raw"
+    local relevant
+    relevant=$(snapshot_under "$tmp_dir") || {
+        echo "prune-tmp: could not take the open-path snapshot; pruning nothing" >&2
+        return 0
+    }
+    local -A in_use=()
+    if [ -n "$relevant" ]; then
+        local line
+        while IFS= read -r line; do
+            for entry in "${candidates[@]}"; do
+                case $line in
+                    *"$entry/"*|*"$entry "*) in_use["$entry"]=1 ;;
+                esac
+            done
+        done <<< "$relevant"
+    fi
+    local name total=0
+    for entry in "${candidates[@]}"; do
+        [ -z "${in_use[$entry]:-}" ] || continue
+        size=${sizes[$entry]:-}
+        [ -n "$size" ] || continue
         name=${entry##*/}
         if [ -L "$entry" ]; then
             rm -f -- "$entry" || continue
@@ -119,9 +133,11 @@ prune_tmp() {
             rm -rf -- "$entry" || continue
         fi
         total=$((total + size))
-        echo "prune-tmp: removed $name ($(freed_bytes "$size"))"
+        human_size "$size"
+        echo "prune-tmp: removed $name ($size_text)"
     done
-    echo "prune-tmp: total freed $(freed_bytes "$total")"
+    human_size "$total"
+    echo "prune-tmp: total freed $size_text"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

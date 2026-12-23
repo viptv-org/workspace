@@ -81,7 +81,14 @@ shared_worktree_path() {
         rmdir -- "$old_parent" 2>/dev/null || { printf '%s\n' "$old_wt"; return 0; }
     fi
     mkdir -p -- "$(dirname -- "$old_parent")" "$fast_parent" || return 1
-    ln -s -- "$fast_parent" "$old_parent" || { printf '%s\n' "$old_wt"; return 0; }
+    if ! ln -sT -- "$fast_parent" "$old_parent" 2>/dev/null; then
+        if [ -L "$old_parent" ] && [ "$(realpath -m -- "$old_parent")" = "$(realpath -m -- "$fast_parent")" ]; then
+            printf '%s\n' "$fast_wt"
+        else
+            printf '%s\n' "$old_wt"
+        fi
+        return 0
+    fi
     printf '%s\n' "$fast_wt"
 }
 

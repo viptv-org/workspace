@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Checks prune-tmp.sh: removes old top-level entries owned by the current user
-# that no process holds, keeps young entries, unreadable or foreign-owned ones,
-# never follows a symlink out of <disk>/tmp and prunes nothing without lsof or
-# fuser or with a missing or / fast disk setting.
+# that no process holds, keeps young entries (mtime or ctime), sockets and
+# fifos, unreadable or foreign-owned ones, never follows a symlink out of
+# <disk>/tmp, deletes nothing on an empty snapshot or without lsof or fuser,
+# and refuses a missing or / fast disk setting.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 script=$here/prune-tmp.sh
@@ -14,10 +15,14 @@ export HOME=$tmp/home
 export VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk
 export VIPTV_FAST_DISK=$tmp/fast
 unset PRUNE_TMP_UID
+base=$(date +%s)
+RUN_NOW=$((base + 4 * 86400))
+export PRUNE_TMP_NOW=$RUN_NOW
 failures=0
 fail() { echo "FAIL: $*" >&2; failures=$((failures + 1)); }
 check() { if eval "$1"; then echo "ok: $2"; else fail "$2"; fi; }
-old() { touch -h -d '4 days ago' "$@"; }
+old() { touch -h -d "@$((base - 4 * 86400))" "$@"; }
+young() { touch -h -d "@$((base + 2 * 86400))" "$@"; }
 
 reset_fast() {
     rm -rf "$tmp/fast"
@@ -34,11 +39,13 @@ reset_fast
 printf x > "$tmp/fast/tmp/oldfile"
 old "$tmp/fast/tmp/oldfile"
 printf x > "$tmp/fast/tmp/newfile"
+young "$tmp/fast/tmp/newfile"
 mkdir -p "$tmp/fast/tmp/olddir/sub"
 printf x > "$tmp/fast/tmp/olddir/sub/oldchild"
 old "$tmp/fast/tmp/olddir/sub/oldchild" "$tmp/fast/tmp/olddir/sub" "$tmp/fast/tmp/olddir"
 mkdir -p "$tmp/fast/tmp/newdir"
 printf x > "$tmp/fast/tmp/newdir/f"
+young "$tmp/fast/tmp/newdir/f"
 mkdir -p "$tmp/fast/other/oldoutside"
 printf x > "$tmp/fast/other/oldoutside/f"
 old "$tmp/fast/other/oldoutside/f" "$tmp/fast/other/oldoutside" "$tmp/fast/other"
@@ -56,14 +63,16 @@ check 'grep -q "prune-tmp: removed olddir" <<<"$out"' "old entries: the removed 
 check '[ "$(grep -c "prune-tmp: removed " <<<"$out")" = 2 ]' "old entries: one line per removed entry"
 check 'grep -q "prune-tmp: total freed " <<<"$out"' "old entries: a total is printed"
 
-# --- age is the newest mtime inside, and only top-level entries are considered
+# --- age is the newest mtime or ctime inside, and only top-level entries are considered
 reset_fast
 mkdir -p "$tmp/fast/tmp/oldwithyoung"
 printf x > "$tmp/fast/tmp/oldwithyoung/young"
+young "$tmp/fast/tmp/oldwithyoung/young"
 old "$tmp/fast/tmp/oldwithyoung"
 mkdir -p "$tmp/fast/tmp/youngwithold"
 printf x > "$tmp/fast/tmp/youngwithold/oldchild"
 old "$tmp/fast/tmp/youngwithold/oldchild"
+young "$tmp/fast/tmp/youngwithold"
 mkdir -p "$tmp/fast/tmp/olddeep/a/b"
 printf x > "$tmp/fast/tmp/olddeep/a/b/oldchild"
 old "$tmp/fast/tmp/olddeep/a/b/oldchild" "$tmp/fast/tmp/olddeep/a/b" "$tmp/fast/tmp/olddeep/a" "$tmp/fast/tmp/olddeep"
@@ -72,10 +81,21 @@ check '[ -e "$tmp/fast/tmp/oldwithyoung/young" ]' "newest mtime: a young file in
 check '[ -e "$tmp/fast/tmp/youngwithold/oldchild" ]' "top-level only: an old file inside a young folder stays"
 check '[ ! -e "$tmp/fast/tmp/olddeep" ]' "newest mtime: an all-old nested folder is removed"
 
+# --- old mtimes on everything, but ctime just now, keeps the entry
+reset_fast
+mkdir -p "$tmp/fast/tmp/justcreated"
+printf x > "$tmp/fast/tmp/justcreated/f"
+old "$tmp/fast/tmp/justcreated/f" "$tmp/fast/tmp/justcreated"
+out=$(env PRUNE_TMP_NOW=$base timeout 30 bash "$script" 2>"$tmp/err")
+code=$?
+check '[ "$code" = 0 ]' "ctime: exit 0"
+check '[ -e "$tmp/fast/tmp/justcreated/f" ]' "ctime: old mtimes with a fresh ctime stay"
+
 # --- a symlink is removed by itself; its target outside tmp is never touched
 reset_fast
 mkdir -p "$tmp/outside/target"
 printf x > "$tmp/outside/target/young"
+young "$tmp/outside/target/young"
 old "$tmp/outside/target"
 ln -s "$tmp/outside/target" "$tmp/fast/tmp/oldlink"
 old "$tmp/fast/tmp/oldlink"
@@ -92,7 +112,7 @@ ln -s "$tmp/outside-tmp" "$tmp/fast/tmp"
 run
 check '[ -e "$tmp/outside-tmp/old" ]' "symlink: a tmp dir that is itself a symlink is not followed"
 
-# --- open files and directories are kept
+# --- open files, open directories and mappings are kept
 reset_fast
 printf x > "$tmp/fast/tmp/openfile"
 old "$tmp/fast/tmp/openfile"
@@ -113,18 +133,19 @@ reset_fast
 mkdir -p "$tmp/fast/tmp/opendir"
 printf x > "$tmp/fast/tmp/opendir/f"
 old "$tmp/fast/tmp/opendir/f" "$tmp/fast/tmp/opendir"
-( exec 9<"$tmp/fast/tmp/opendir/f"; sleep 30 ) &
+( cd "$tmp/fast/tmp/opendir" && exec sleep 30 ) &
 holder=$!
 for _ in $(seq 1 100); do
-    [ -n "$(lsof -t +D "$tmp/fast/tmp/opendir" 2>/dev/null)" ] && break
+    [ "$(readlink "/proc/$holder/cwd" 2>/dev/null)" = "$tmp/fast/tmp/opendir" ] && break
     sleep 0.05
 done
 run
-check '[ -e "$tmp/fast/tmp/opendir/f" ]' "open directory: a directory with an open child stays"
+check '[ -d "$tmp/fast/tmp/opendir" ]' "open directory: a directory used as a working dir stays"
 kill "$holder" 2>/dev/null
 wait "$holder" 2>/dev/null
+run
+check '[ ! -e "$tmp/fast/tmp/opendir" ]' "open directory: the directory goes once unused"
 
-# --- a deleted file still mapped by a process keeps its directory
 if command -v python3 >/dev/null 2>&1; then
     reset_fast
     mkdir -p "$tmp/fast/tmp/mapped"
@@ -151,6 +172,31 @@ PY
     run
     check '[ ! -e "$tmp/fast/tmp/mapped" ]' "deleted mapping: the directory goes once the mapping ends"
 fi
+
+# --- folders holding a socket or a fifo stay
+reset_fast
+mkdir -p "$tmp/fast/tmp/withfifo"
+mkfifo "$tmp/fast/tmp/withfifo/pipe"
+old "$tmp/fast/tmp/withfifo"
+mkdir -p "$tmp/fast/tmp/withsocket"
+if command -v python3 >/dev/null 2>&1; then
+python3 - "$tmp/fast/tmp/withsocket/sock" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[1])
+s.close()
+PY
+fi
+old "$tmp/fast/tmp/withsocket"
+mkdir -p "$tmp/fast/tmp/plainold"
+printf x > "$tmp/fast/tmp/plainold/f"
+old "$tmp/fast/tmp/plainold/f" "$tmp/fast/tmp/plainold"
+run
+check '[ -d "$tmp/fast/tmp/withfifo" ]' "special files: a folder holding a fifo stays"
+if command -v python3 >/dev/null 2>&1; then
+    check '[ -d "$tmp/fast/tmp/withsocket" ]' "special files: a folder holding a socket stays"
+fi
+check '[ ! -e "$tmp/fast/tmp/plainold" ]' "special files: a plain old folder still goes"
 
 # --- entries owned by another user are kept
 reset_fast
@@ -200,6 +246,63 @@ code=$?
 check '[ "$code" = 0 ]' "no lsof/fuser: exit 0"
 check '[ -e "$tmp/fast/tmp/nolsof" ]' "no lsof/fuser: nothing is removed"
 check '[ ! -e "$tmp/bin/lsof" ] && [ ! -e "$tmp/bin/fuser" ]' "no lsof/fuser: the test PATH hides lsof and fuser"
+
+# --- no old entries prints the total without looking at lsof
+reset_fast
+printf x > "$tmp/fast/tmp/youngonly"
+young "$tmp/fast/tmp/youngonly"
+mkdir -p "$tmp/bin-openlog"
+for cmd in lsof fuser; do
+    cat > "$tmp/bin-openlog/$cmd" <<SH
+#!/usr/bin/env bash
+printf '%s\n' "$cmd" >> "$tmp/open.called"
+exit 1
+SH
+    chmod +x "$tmp/bin-openlog/$cmd"
+done
+: > "$tmp/open.called"
+out=$(timeout 30 env PATH="$tmp/bin-openlog:$PATH" VIPTV_FAST_DISK=$tmp/fast VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk \
+    bash "$script" 2>"$tmp/err")
+code=$?
+check '[ "$code" = 0 ]' "no candidates: exit 0"
+check 'grep -q "prune-tmp: total freed 0" <<<"$out"' "no candidates: the total is printed"
+check '[ ! -s "$tmp/open.called" ]' "no candidates: lsof and fuser are not called"
+
+# --- an empty snapshot deletes nothing
+reset_fast
+printf x > "$tmp/fast/tmp/unsnapshotted"
+old "$tmp/fast/tmp/unsnapshotted"
+mkdir -p "$tmp/shim-nofind"
+real_find=$(command -v find)
+cat > "$tmp/shim-nofind/find" <<SH
+#!/usr/bin/env bash
+case " \$* " in
+    *" /proc "*) exit 0 ;;
+esac
+exec "$real_find" "\$@"
+SH
+chmod +x "$tmp/shim-nofind/find"
+out=$(timeout 30 env PATH="$tmp/shim-nofind:$PATH" VIPTV_FAST_DISK=$tmp/fast VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk \
+    bash "$script" 2>"$tmp/err")
+code=$?
+check '[ "$code" = 0 ]' "empty snapshot: exit 0"
+check '[ -e "$tmp/fast/tmp/unsnapshotted" ]' "empty snapshot: nothing is removed"
+check 'grep -q "could not take the open-path snapshot" "$tmp/err"' "empty snapshot: the failure is reported"
+
+reset_fast
+printf x > "$tmp/fast/tmp/noawk"
+old "$tmp/fast/tmp/noawk"
+mkdir -p "$tmp/bin-noawk"
+for cmd in bash dirname realpath mkdir find stat date du rm id lsof fuser; do
+    p=$(command -v "$cmd" 2>/dev/null) || continue
+    ln -sf "$p" "$tmp/bin-noawk/$cmd"
+done
+out=$(timeout 30 env PATH="$tmp/bin-noawk" VIPTV_FAST_DISK=$tmp/fast VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk \
+    /bin/bash "$script" 2>"$tmp/err")
+code=$?
+check '[ "$code" = 0 ]' "unavailable snapshot: exit 0"
+check '[ -e "$tmp/fast/tmp/noawk" ]' "unavailable snapshot: nothing is removed"
+check 'grep -q "could not take the open-path snapshot" "$tmp/err"' "unavailable snapshot: the failure is reported"
 
 # --- a missing fast disk setting does nothing
 reset_fast
