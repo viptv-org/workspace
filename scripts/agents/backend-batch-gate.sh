@@ -12,14 +12,20 @@
 # dev gateway to playback-gateway main, checks it against the promoted backend
 # and only then updates the dev backend; if that fails main stays promoted and
 # the gate exits 6. GATE_DRY_RUN=1 prints the SHA, the CI verdict and what the
-# dev release would do, without waiting, and stops.
+# dev release would do, without waiting, and stops. GATE_WORKTREE overrides
+# the gate's worktree.
 set -o pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
+. "$here/lib/worktree-disk.sh"
 . "$here/lib/gate-run.sh"
 . "$here/lib/gate-ci.sh"
 branch=${GATE_BRANCH:-edge}
-wt=/tmp/viptv-wt/gate-backend/backend   # outside the workspace: Zeron port probes break backend tests there
+if [ -n "${GATE_WORKTREE:-}" ]; then wt=$GATE_WORKTREE
+else
+    # outside the workspace: Zeron port probes break backend tests there
+    wt=$(shared_worktree_path gate-backend backend) || exit 2
+fi
 gate_lock backend || exit
 release_dev() {
     "$WS_ROOT/scripts/agents/dev-gateway.sh" release "$wt" 8>&- || { echo "DEV HELD ${sha:0:7}: main promoted, dev not updated"; exit 6; }
@@ -49,6 +55,7 @@ esac
 gate_logs backend "$sha" || exit 2
 run=$GATE_LOG_DIR
 "$WS_ROOT/scripts/agents/lib/prune-targets.sh" || true
+"$WS_ROOT/scripts/agents/lib/prune-tmp.sh" || true
 export RUSTUP_TOOLCHAIN=1.98 CARGO_TARGET_DIR=/srv/fast/rust-target-backend-gate
 echo "gate backend $branch $rev: cargo test + live-runtime tests + engine sync check"
 python3 scripts/sync-engine.py check > "$run/sync.log" 2>&1 || { echo "RED $rev: engine snapshot check failed (see $run/sync.log)"; exit 1; }

@@ -287,6 +287,16 @@ SH
     scene "a dry run names the state and changes nothing"
     fake_checks "$c1" 10 ios-left queued
     GATE_DRY_RUN=1 gate; exits 0; main_at "$c0"; went_out "$c1" "$c0"; says 'CI app checks: waiting'
+
+    scene "with a fast disk the gate worktree goes on it behind a symlink"
+    fake_checks "$c1" 10 green green
+    mkdir -p "$tmp/fast"
+    env -u GATE_WORKTREE VIPTV_FAST_DISK=$tmp/fast VIPTV_BACKEND_WT_ROOT=$tmp/tmpwt \
+        timeout 60 bash "$agents/gate-under-test.sh" > "$tmp/out" 2>&1; code=$?
+    exits 0; main_at "$c1"; tagged 1
+    [ -e "$tmp/fast/worktrees/gate-app/app/.git" ] || fail "the gate worktree is not on the fast disk"
+    [ -L "$tmp/tmpwt/gate-app" ] || fail "the documented gate-app parent is not a symlink"
+    [ "$(readlink -f "$tmp/tmpwt/gate-app")" = "$tmp/fast/worktrees/gate-app" ] || fail "the gate-app symlink points elsewhere"
     ;;
 *) echo "no lane $1" >&2; exit 2 ;;
 esac

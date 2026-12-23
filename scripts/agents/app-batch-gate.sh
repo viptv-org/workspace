@@ -36,6 +36,7 @@
 set -o pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
+. "$here/lib/worktree-disk.sh"
 . "$here/lib/gate-run.sh"
 . "$here/lib/kotlin-cache.sh"
 . "$here/lib/app-desktop-tests.sh"
@@ -47,7 +48,8 @@ gate_ci_checkout() {
 gate_ci_target() { gate_note "$1"; }
 app=$ORG_ROOT/app
 branch=${GATE_BRANCH:-edge}
-wt=${GATE_WORKTREE:-/tmp/viptv-wt/gate-app/app}
+if [ -n "${GATE_WORKTREE:-}" ]; then wt=$GATE_WORKTREE
+else wt=$(shared_worktree_path gate-app app) || exit 2; fi
 state=$HOME/.local/state/viptv-kmp
 apk_dir=$state/apk
 DEV_BUILDS_STATE=$state
@@ -77,6 +79,7 @@ prepare_run() {
     printf 'source %q\nKMP_APP=%q\n' "$ORG_ROOT/.kmp-dev/config.env" "$wt" > "$run/kmp/config.env" || exit 2
     kmp="$run/kmp/kmp.sh"
     "$WS_ROOT/scripts/agents/lib/prune-targets.sh" || true
+    "$WS_ROOT/scripts/agents/lib/prune-tmp.sh" || true
     export RUSTUP_TOOLCHAIN=1.98.0 JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 LC_ALL=C VIPTV_PLAYBACK_GATEWAY=$ORG_ROOT/playback-gateway
     prepared=$sha
 }

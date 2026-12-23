@@ -34,4 +34,5 @@ fi
 git branch -D "$branch" >/dev/null 2>&1 || true
 git worktree prune
 "$WS_ROOT/scripts/agents/lib/prune-targets.sh" || true
+"$WS_ROOT/scripts/agents/lib/prune-tmp.sh" || true
 echo "cleaned ${wt:-no worktree} and $branch"

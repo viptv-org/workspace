@@ -76,6 +76,28 @@ grep -q "app=$app " "$FAKE_LOG" && fail "kmp.sh built from the main app clone: $
 [ "$(main_head)" = "$c3" ] && [ "$(main_branch)" = main ] && [ -z "$(main_status)" ] ||
     fail "web-sync changed the main app clone (head $(main_head), branch $(main_branch))"
 
+echo "with a fast disk the web worktree goes on it behind a symlink:"
+mkdir -p "$tmp/fast"
+printf 'old\n' > "$state/web/REVISION"
+: > "$FAKE_LOG"
+env -u WEB_SYNC_WORKTREE VIPTV_FAST_DISK=$tmp/fast VIPTV_BACKEND_WT_ROOT=$tmp/tmpwt \
+    timeout 30 "$script" > "$tmp/out" 2>&1; code=$?
+[ $code = 0 ] || fail "web-sync with a fast disk exited $code: $(cat "$tmp/out")"
+[ -e "$tmp/fast/worktrees/web-sync/app/.git" ] || fail "the web worktree is not on the fast disk"
+[ -L "$tmp/tmpwt/web-sync" ] || fail "the documented web-sync parent is not a symlink"
+[ "$(readlink -f "$tmp/tmpwt/web-sync")" = "$tmp/fast/worktrees/web-sync" ] || fail "the web-sync symlink points elsewhere"
+grep -q "kmp build web app=$tmp/fast/worktrees/web-sync/app " "$FAKE_LOG" ||
+    fail "kmp.sh did not build from the fast-disk web worktree: $(cat "$FAKE_LOG")"
+
+printf 'old\n' > "$state/web/REVISION"
+: > "$FAKE_LOG"
+env WEB_SYNC_WORKTREE=$tmp/explicit/app VIPTV_FAST_DISK=$tmp/fast VIPTV_BACKEND_WT_ROOT=$tmp/tmpwt \
+    timeout 30 "$script" > "$tmp/out" 2>&1; code=$?
+[ $code = 0 ] || fail "web-sync with an explicit worktree exited $code: $(cat "$tmp/out")"
+[ -e "$tmp/explicit/app/.git" ] || fail "the explicit worktree was not used"
+grep -q "kmp build web app=$tmp/explicit/app " "$FAKE_LOG" ||
+    fail "kmp.sh did not build from the explicit worktree: $(cat "$FAKE_LOG")"
+
 echo "skips when the web app already carries the latest good tag:"
 run
 [ $code = 0 ] || fail "web-sync exited $code: $out"

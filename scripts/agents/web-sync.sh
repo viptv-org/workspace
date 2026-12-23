@@ -9,16 +9,19 @@
 # Exit: 0 ok or skipped, 1 fetch or build failed, 2 setup problem.
 # Overrides: WEB_SYNC_APP (default <org>/app), WEB_SYNC_STATE (default
 # ~/.local/state/viptv-kmp), WEB_SYNC_WORKTREE (default
-# /tmp/viptv-wt/web-sync/app), WEB_SYNC_KMP (default <org>/.kmp-dev/kmp.sh),
+# /tmp/viptv-wt/web-sync/app, or <fast disk>/worktrees/web-sync/app when the
+# fast disk is configured), WEB_SYNC_KMP (default <org>/.kmp-dev/kmp.sh),
 # WEB_SYNC_KMP_CONFIG (default <org>/.kmp-dev/config.env), WEB_SYNC_HEAVY
 # (default heavy.sh next to this script), WEB_SYNC_LOG (default
 # <state>/logs/web-sync.log).
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
+. "$here/lib/worktree-disk.sh"
 app=${WEB_SYNC_APP:-$ORG_ROOT/app}
 state=${WEB_SYNC_STATE:-$HOME/.local/state/viptv-kmp}
-wt=${WEB_SYNC_WORKTREE:-/tmp/viptv-wt/web-sync/app}
+if [ -n "${WEB_SYNC_WORKTREE:-}" ]; then wt=$WEB_SYNC_WORKTREE
+else wt=$(shared_worktree_path web-sync app) || exit 2; fi
 kmp=${WEB_SYNC_KMP:-$ORG_ROOT/.kmp-dev/kmp.sh}
 kmp_config=${WEB_SYNC_KMP_CONFIG:-$ORG_ROOT/.kmp-dev/config.env}
 heavy=${WEB_SYNC_HEAVY:-$here/heavy.sh}

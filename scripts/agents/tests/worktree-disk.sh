@@ -291,5 +291,73 @@ check '[ "$code" = 0 ]' "old claim merge: exit 0"
 check '[ ! -e "$org/.worktrees/tv-web-18" ]' "old claim merge: the documented folder is gone"
 check '[ ! -e "$tmp/fast/worktrees/tv-web-18" ] && [ -e "$tmp/fast/worktrees/other-1/keep" ]' "old claim merge: the fast disk is untouched"
 
+# --- gate and web-sync worktrees: unconfigured keep the old paths
+setup
+rm -rf "$tmp/tmpwt"
+. "$agents/lib/worktree-disk.sh"
+export ORG_ROOT=$org WS_ROOT=$org VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk
+unset VIPTV_FAST_DISK
+for spec in "gate-app app" "gate-backend backend" "web-sync app"; do
+    set -- $spec; name=$1; repo=$2
+    got=$(shared_worktree_path "$name" "$repo")
+    check '[ "$got" = "$tmp/tmpwt/$name/$repo" ]' "unconfigured shared: $name keeps its documented path"
+    check '[ ! -e "$tmp/tmpwt/$name" ]' "unconfigured shared: $name creates nothing"
+done
+
+# --- configured: a new gate/web-sync worktree goes on the fast disk behind a symlink
+mkdir -p "$tmp/fast"
+export VIPTV_FAST_DISK=$tmp/fast
+for spec in "gate-app app" "gate-backend backend" "web-sync app"; do
+    set -- $spec; name=$1; repo=$2
+    got=$(shared_worktree_path "$name" "$repo")
+    check '[ "$got" = "$tmp/fast/worktrees/$name/$repo" ]' "configured shared: $name goes on the fast disk"
+    check '[ -L "$tmp/tmpwt/$name" ]' "configured shared: $name documented parent is a symlink"
+    check '[ "$(readlink -f "$tmp/tmpwt/$name")" = "$tmp/fast/worktrees/$name" ]' "configured shared: $name symlink points at the fast-disk parent"
+    check '[ "$(shared_worktree_path "$name" "$repo")" = "$got" ]' "configured shared: $name resolves the same path again"
+done
+
+# --- a real old worktree stays where it is for every gate/web-sync name
+setup
+rm -rf "$tmp/tmpwt"
+mkdir -p "$tmp/fast"
+export VIPTV_FAST_DISK=$tmp/fast
+for spec in "gate-app app" "gate-backend backend" "web-sync app"; do
+    set -- $spec; name=$1; repo=$2
+    mkdir -p "$tmp/tmpwt/$name/$repo"
+    : > "$tmp/tmpwt/$name/$repo/.git"
+    got=$(shared_worktree_path "$name" "$repo")
+    check '[ "$got" = "$tmp/tmpwt/$name/$repo" ]' "old shared worktree: $name keeps the documented path"
+    check '[ ! -L "$tmp/tmpwt/$name" ]' "old shared worktree: $name documented parent is untouched"
+    check '[ ! -e "$tmp/fast/worktrees/$name" ]' "old shared worktree: $name creates no fast-disk folder"
+done
+
+# --- remove_agent_worktree never removes a gate or web-sync worktree
+setup
+rm -rf "$tmp/tmpwt"
+mkdir -p "$tmp/fast"
+export VIPTV_FAST_DISK=$tmp/fast ORG_ROOT=$org WS_ROOT=$org
+export VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk
+for spec in "gate-app app" "gate-backend backend" "web-sync app"; do
+    set -- $spec; name=$1; repo=$2
+    mkdir -p "$tmp/fast/worktrees/$name/$repo"
+    : > "$tmp/fast/worktrees/$name/$repo/.git"
+    remove_agent_worktree "$repo" "$tmp/fast/worktrees/$name/$repo" 2>/dev/null; rc=$?
+    check '[ "$rc" = 1 ]' "cleanup protected: $name on the fast disk is refused"
+    check '[ -e "$tmp/fast/worktrees/$name/$repo/.git" ]' "cleanup protected: $name on the fast disk survives"
+    mkdir -p "$tmp/tmpwt/$name/$repo"
+    : > "$tmp/tmpwt/$name/$repo/.git"
+    remove_agent_worktree "$repo" "$tmp/tmpwt/$name/$repo" 2>/dev/null; rc=$?
+    check '[ "$rc" = 1 ]' "cleanup protected: $name at the documented path is refused"
+    check '[ -e "$tmp/tmpwt/$name/$repo/.git" ]' "cleanup protected: $name at the documented path survives"
+done
+
+# --- every gate and web-sync script resolves its worktree through the shared helper
+for pair in "app-batch-gate.sh GATE_WORKTREE gate-app" "backend-batch-gate.sh GATE_WORKTREE gate-backend" "web-sync.sh WEB_SYNC_WORKTREE web-sync"; do
+    set -- $pair; script=$1 override=$2 name=$3
+    grep -q 'shared_worktree_path' "$agents/$script" || fail "$script does not use the shared worktree path helper"
+    grep -q "\[$override" "$agents/$script" || grep -q "$override" "$agents/$script" || fail "$script does not keep its worktree override"
+    grep -q "$name" "$agents/$script" || fail "$script does not name $name"
+done
+
 [ "$failures" = 0 ] || { echo "$failures failure(s)" >&2; exit 1; }
 echo "worktree-disk: all checks passed"
