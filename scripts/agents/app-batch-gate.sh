@@ -52,6 +52,7 @@ if [ -n "${GATE_WORKTREE:-}" ]; then wt=$GATE_WORKTREE
 else wt=$(shared_worktree_path gate-app app) || exit 2; fi
 state=$HOME/.local/state/viptv-kmp
 apk_dir=$state/apk
+split_dir=$apk_dir/splits
 DEV_BUILDS_STATE=$state
 GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run" GATE_CI_SEEN=
 [ "${GATE_EARLY_DEV_BUILD:-1}" != 0 ] || GATE_CI_SEEN=all
@@ -84,14 +85,32 @@ prepare_run() {
     prepared=$sha
 }
 
+keep_apk_splits() {
+    local apk=$1 marker=$2 output universal rev split
+    output=$wt/androidApp/build/outputs/apk
+    universal=$(ls -t "$output"/*/*-universal-*.apk 2>/dev/null | head -n1)
+    [ -n "$universal" ] && [ "$universal" -nt "$marker" ] || return 0
+    cp -f "$universal" "$apk_dir/$apk"
+    rm -rf "$split_dir"
+    mkdir -p "$split_dir"
+    rev=${apk#viptv-kmp-}
+    rev=${rev%.apk}
+    for split in "$(dirname "$universal")"/*.apk; do
+        [ "$split" = "$universal" ] && continue
+        cp -f "$split" "$split_dir/$rev-$(basename "$split")"
+    done
+}
+
 build_apk() {
     local apk=viptv-kmp-${sha:0:12}.apk
     if [ "$(readlink "$apk_dir/latest.apk")" = "$apk" ] && [ -f "$apk_dir/$apk" ]; then
         echo "APK already built from $sha"
         return
     fi
-    RUSTUP_TOOLCHAIN=1.98 gate_gradle "$wt" "$run/apk.log" "$WS_ROOT/scripts/agents/heavy.sh" bash "$kmp" build apk || { echo "RED $rev: APK build failed (see $run/apk.log)"; exit 3; }
+    touch "$run/apk.stamp"
+    RUSTUP_TOOLCHAIN=1.98 gate_gradle "$wt" "$run/apk.log" env VIPTV_ANDROID_ABI_SPLITS=true "$WS_ROOT/scripts/agents/heavy.sh" bash "$kmp" build apk || { echo "RED $rev: APK build failed (see $run/apk.log)"; exit 3; }
     [ "$(readlink "$apk_dir/latest.apk")" = "$apk" ] || { echo "RED $rev: latest.apk is $(readlink "$apk_dir/latest.apk"), not the tested $sha"; exit 3; }
+    keep_apk_splits "$apk" "$run/apk.stamp"
     echo "APK built from $sha"
 }
 
@@ -107,7 +126,11 @@ dev_builds() {
         fi
     fi
     if dev_build_due android-feed "$sha" "$wt"; then
-        if bash "$kmp" publish-update > "$run/publish.log" 2>&1; then
+        local split_apks=
+        if [ -d "$split_dir" ]; then
+            split_apks=$(find "$split_dir" -maxdepth 1 -name "${sha:0:12}-*.apk" -print | sort | paste -sd:)
+        fi
+        if VIPTV_ANDROID_SPLIT_APKS="$split_apks" bash "$kmp" publish-update > "$run/publish.log" 2>&1; then
             dev_build_done android-feed "$sha"
             echo "Published update feed: $(tail -1 "$run/publish.log")"
         else

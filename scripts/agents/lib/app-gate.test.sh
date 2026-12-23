@@ -61,9 +61,18 @@ case "\$1 \${2:-}" in
 "build apk")
     put_out apk "\$sha"
     mkdir -p "\$STATE/apk" && touch "\$STATE/apk/viptv-kmp-\${sha:0:12}.apk"
+    if [ "\${VIPTV_ANDROID_ABI_SPLITS:-}" = true ] && [ -z "\${FAKE_APP_NO_SPLITS:-}" ]; then
+        out="\$KMP_APP/androidApp/build/outputs/apk/qa"
+        mkdir -p "\$out"
+        for abi in arm64-v8a armeabi-v7a x86_64; do echo "split-\$abi" > "\$out/androidApp-\$abi-qa.apk"; done
+        echo universal > "\$out/androidApp-universal-qa.apk"
+        echo split-picked > "\$STATE/apk/viptv-kmp-\${sha:0:12}.apk"
+    fi
     ln -sfn "viptv-kmp-\${sha:0:12}.apk" "\$STATE/apk/latest.apk" ;;
 "install-apk emulator-5580") put_out tv "\$(latest)" ;;
-"publish-update ") put_out android-feed "\$(latest)" ;;
+"publish-update ")
+    put_out android-feed "\$(latest)"
+    printf 'latest=%s\nsplits=%s\n' "\$(cat "\$STATE/apk/\$(readlink "\$STATE/apk/latest.apk")")" "\${VIPTV_ANDROID_SPLIT_APKS:-}" > "\$STATE/apk/publish-record" ;;
 "build web") put_out web "\$sha"; mkdir -p "\$STATE/web"; echo "\$sha" > "\$STATE/web/REVISION" ;;
 *) echo "kmp double: \$*" >&2; exit 1 ;;
 esac
@@ -149,6 +158,20 @@ case $1 in
         fake_checks "$c1" 10 "${app%:*}" queued
         GATE_CI_WAIT=0 gate; exits "${app#*:}"; main_at "$c0"; tagged 0; went_out "$c1" "$c0"
     done
+
+    scene "the APK build keeps the universal file as latest and hands the splits to the publisher"
+    fake_checks "$c1" 10 ios-left queued
+    GATE_CI_WAIT=0 gate; exits 5
+    [ "$(cat "$STATE/apk/$(readlink "$STATE/apk/latest.apk")")" = universal ] || fail "latest.apk is not the universal APK"
+    [ "$(ls "$STATE/apk/splits" | sort | tr '\n' ' ')" = "${c1:0:12}-androidApp-arm64-v8a-qa.apk ${c1:0:12}-androidApp-armeabi-v7a-qa.apk ${c1:0:12}-androidApp-x86_64-qa.apk " ] || fail "splits: $(ls "$STATE/apk/splits")"
+    record=$(cat "$STATE/apk/publish-record")
+    [ "$(grep -o "${c1:0:12}-androidApp-" <<< "$record" | wc -l)" = 3 ] || fail "$record"
+
+    scene "an app commit without ABI splits publishes the universal feed only"
+    fake_checks "$c1" 10 ios-left queued
+    FAKE_APP_NO_SPLITS=1 GATE_CI_WAIT=0 gate; exits 5
+    [ ! -e "$STATE/apk/splits" ] || fail "splits were copied for a commit without them"
+    [ "$(grep '^splits=' "$STATE/apk/publish-record")" = "splits=" ] || fail "$(cat "$STATE/apk/publish-record")"
     ;;
 3)
     scene "iOS red after the dev builds: loud, main stays, the next gate covers the fix"
