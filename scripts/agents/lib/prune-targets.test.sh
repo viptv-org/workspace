@@ -25,7 +25,7 @@ mkdir -p "$targets"/rust-target-live-4 "$targets"/rust-target-live-5 \
     "$targets"/rust-target-pg-7 "$targets"/rust-target-app-gate "$targets"/rust-target-viptv
 
 . "$here/prune-targets.sh"
-PRUNE_TARGET_ROOT=$targets PRUNE_ORG_ROOT=$org PRUNE_WS_ROOT=$org/workspace PRUNE_DISK_THRESHOLD=101 \
+PRUNE_TARGET_ROOT=$targets PRUNE_ORG_ROOT=$org PRUNE_WS_ROOT=$org/workspace PRUNE_DISK_USE=50 \
     prune_targets > "$tmp/out" 2>&1
 
 [ -d "$targets/rust-target-live-4" ] || fail "a live worktree's target was removed"

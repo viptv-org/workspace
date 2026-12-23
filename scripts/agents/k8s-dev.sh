@@ -32,7 +32,9 @@
 # live in $KMP_STATE/k8s. Images are built with K8S_DEV_BUILDER (default
 # rootless podman: docker's data root sits on a slow SMR disk). Overrides for
 # tests: K8S_DEV_KUBECTL, K8S_DEV_SUDO, K8S_DEV_DOCKER, K8S_DEV_BUILDER,
-# K8S_DEV_CTR, K8S_DEV_IMPORT, K8S_DEV_CLOUDFLARED, K8S_DEV_SYSTEMCTL.
+# K8S_DEV_CTR, K8S_DEV_IMPORT, K8S_DEV_CLOUDFLARED, K8S_DEV_SYSTEMCTL,
+# K8S_DEV_NOW (epoch seconds), K8S_DEV_DISK_TOTAL_BYTES and
+# K8S_DEV_DISK_FREE_BYTES (root filesystem readings of the backend node).
 set -euo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
@@ -290,8 +292,10 @@ try:
 except Exception:
     sys.exit(0)
 st = os.statvfs(rootfs)
-total = st.f_frsize * st.f_blocks
-free = st.f_frsize * st.f_bavail
+total = os.environ.get("K8S_DEV_DISK_TOTAL_BYTES")
+free = os.environ.get("K8S_DEV_DISK_FREE_BYTES")
+total = int(total) if total else st.f_frsize * st.f_blocks
+free = int(free) if free else st.f_frsize * st.f_bavail
 m = re.fullmatch(r"([0-9.]+)%", hard)
 if m:
     limit = total * float(m.group(1)) / 100
@@ -313,7 +317,7 @@ elif free <= limit + margin:
 
 check_health() {
     local alerts=() d spec ready since now age disk joined
-    now=$(date +%s)
+    now=${K8S_DEV_NOW:-$(date +%s)}
     for d in backend gateway; do
         spec=$(k get deploy "$d" -o jsonpath='{.spec.replicas}' 2>/dev/null || true)
         [ -n "$spec" ] || continue
@@ -547,5 +551,5 @@ case "${1:-}" in
     url) cmd_url ;;
     status) cmd_status ;;
     rollback) cmd_rollback ;;
-    *) sed -n '2,35p' "$0"; exit 2 ;;
+    *) sed -n '2,37p' "$0"; exit 2 ;;
 esac
