@@ -3,8 +3,9 @@
 # docker: sync rolls out only when playback-gateway main is ahead of the
 # deployed revision, starts a stopped gateway, keeps the old revision when a build fails and never
 # moves anything in a dry run; check refuses a gateway behind main or behind the
-# backend's pin and runs the backend's contract test on the deployed image;
-# release updates the dev backend only after a passing check; and the backend
+# backend's pin and runs the backend's contract test on the deployed image, on
+# podman by default; release refuses a backend clone behind origin/main and
+# updates the dev backend only after a passing check; and the backend
 # gate releases the dev instance after every promotion. What they build and test
 # goes first in heavy.sh.
 set -uo pipefail
@@ -46,11 +47,23 @@ case "$*" in
     contract*) echo "contract ${VIPTV_HEAVY_PRIORITY:-none}" >> "$FAKE_PRIORITY"; [ -z "${FAKE_CONTRACT_FAIL:-}" ] ;;
 esac
 EOF
-chmod +x "$tmp/bin/k8s" "$tmp/bin/docker"
+cat > "$tmp/bin/podman" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" != unshare ] || { echo /builder/images; exit; }
+echo "podman ${*:9}" >> "$FAKE_LOG"
+EOF
+cat > "$tmp/bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+echo "sudo $*" >> "$FAKE_LOG"
+exit 1
+EOF
+chmod +x "$tmp/bin/"*
 
 backend=$tmp/backend
 mkdir -p "$backend/server/shared" "$backend/scripts"
-git init -q "$backend" && git -C "$backend" commit -q --allow-empty -m b
+git init -q --bare "$tmp/backend-origin.git"
+git init -q "$backend" && git -C "$backend" remote add origin "$tmp/backend-origin.git"
+git -C "$backend" commit -q --allow-empty -m b && git -C "$backend" push -q origin HEAD:main
 pin() { printf '{"playback-gateway":{"revision":"%s"}}\n' "$1" > "$backend/server/shared/NATIVE_CONTRACTS.json"; }
 pin "$c1"
 printf '#!/usr/bin/env bash\ndocker contract "$1"\n' > "$backend/scripts/check-gateway-container.sh"
@@ -107,6 +120,11 @@ run check "$backend"
 [ $code = 0 ] || fail "a current gateway failed the check ($code): $out"
 grep -q '^contract sha256:0123456789abcdef0123$' "$FAKE_LOG" ||
     fail "the contract test did not run on the deployed image through docker: $(cat "$FAKE_LOG")"
+(
+    unset DEV_GATEWAY_DOCKER
+    PATH=$tmp/bin:$PATH K8S_DEV_BUILDER=$tmp/bin/podman DEV_GATEWAY_STORE=$tmp/store run check "$backend"
+    [ $code = 0 ] && grep -qx 'podman contract sha256:0123456789abcdef0123' "$FAKE_LOG" && ! grep -q sudo "$FAKE_LOG"
+) || fail "by default the contract test did not run on podman: $(cat "$FAKE_LOG")"
 GATE_DRY_RUN=1 run check "$backend"
 grep -q contract "$FAKE_LOG" && fail "a dry-run check ran the contract test"
 pin "$side"
@@ -127,6 +145,25 @@ run release "$backend"
 [ $code = 0 ] || fail "release exited $code: $out"
 grep -q updated "$tmp/update.log" || fail "release did not update the dev backend: $out"
 grep -q 'gateway current' "$tmp/update.log" || fail "the dev backend update could not sync the gateway: $(cat "$tmp/update.log")"
+
+echo "release refuses a backend clone behind origin/main:"
+rm -f "$tmp/update.log"
+behind=$tmp/behind
+git clone -q "$tmp/backend-origin.git" "$behind" 2>/dev/null
+cp -r "$backend/server" "$backend/scripts" "$behind"
+git -C "$backend" commit -q --allow-empty -m newer && git -C "$backend" push -q origin HEAD:main
+run release "$behind"
+[ $code = 2 ] || fail "release of a clone behind main exited $code: $out"
+grep -qF "1 commit(s) behind origin/main" <<<"$out" && grep -qF "git -C $behind merge --ff-only origin/main" <<<"$out" ||
+    fail "release did not say how to fast-forward the clone: $out"
+[ ! -s "$FAKE_LOG" ] && [ ! -e "$tmp/update.log" ] || fail "release of a clone behind main went on: $(cat "$FAKE_LOG")"
+git -C "$behind" merge -q --ff-only origin/main
+git -C "$behind" commit -q --allow-empty -m "ahead of main"
+run release "$behind"
+[ $code = 0 ] || fail "release of a clone ahead of main exited $code: $out"
+git -C "$behind" remote set-url origin "$tmp/gone.git"
+run release "$behind"
+[ $code = 2 ] && [ ! -s "$FAKE_LOG" ] || fail "release went on without knowing origin/main ($code): $out"
 
 echo "release steps for heavy.sh:"
 [ "$(sort -u "$FAKE_PRIORITY" | paste -sd,)" = "contract 1,deploy 1" ] ||

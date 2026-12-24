@@ -198,12 +198,14 @@ sooner:
   `main` (commands in the ignored `.kmp-dev/`). The backend gate releases
   the dev instance itself (`scripts/agents/dev-gateway.sh release`): it
   rebuilds the dev gateway when playback-gateway `main` is ahead, runs the
-  backend's gateway contract test against it, and only then backs up the dev
-  database and rebuilds and restarts the dev backend; check its health
-  afterwards. `exit 6` (`DEV HELD`) means `main` is promoted but the dev
+  backend's gateway contract test against it on rootless podman, and only then
+  backs up the dev database and rebuilds and restarts the dev backend; check its
+  health afterwards. `exit 6` (`DEV HELD`) means `main` is promoted but the dev
   instance was not updated: its `DRIFT` line names the gateway mismatch, so
-  fix the gateway or backend before rerunning `dev-gateway.sh release`. Only
-  promoted green builds reach devices, except the early `app` dev builds above;
+  fix the gateway or backend before rerunning `dev-gateway.sh release <backend
+  clone>`, which refuses a clone behind `origin/main` and prints the command
+  that fast-forwards it. Only promoted green builds reach devices, except the
+  early `app` dev builds above;
 - **red**: find the culprit PR from the compile error or failing test and
   send the gate's failure output (the failing test, its assertion and stack,
   or the compile error) back to that issue's agent: the same chat if it

@@ -7,9 +7,10 @@
 # the Ingresses alone until expose and removes Failed or Evicted pods; put stays
 # inside the volume; rollback removes the Ingresses before it points DNS back at
 # the named tunnel and never deletes it; deploy pins imported images and still
-# prunes old ones; ensure-images restores missing images from the builder or the
-# recorded commit, reports unready deployments and disk near the kubelet limit,
-# and stays silent when all is well.
+# prunes old ones; gateway-image reads the image ID from the builder alone;
+# ensure-images restores missing images from the builder or the recorded commit,
+# reports unready deployments and disk near the kubelet limit, and stays silent
+# when all is well.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 script=$here/../k8s-dev.sh
@@ -152,7 +153,9 @@ case "$1" in
         printf '%s\n' "$2" ;;
     image)
         case "$2" in
-            inspect) grep -qxF "$3" "$FAKE_DIR/builder-images" 2>/dev/null || exit 1 ;;
+            inspect)
+                grep -qxF "${!#}" "$FAKE_DIR/builder-images" 2>/dev/null || exit 1
+                echo 0123456789abcdef ;;
             rm)
                 ref=$3
                 if [ -f "$FAKE_DIR/builder-images" ]; then
@@ -479,6 +482,17 @@ grep -qF "ctr images label docker.io/$ref_b io.cri-containerd.pinned=pinned" "$F
 grep -qF "ctr images rm docker.io/viptv/backend:old1" "$FAKE_LOG" || fail "prune did not remove the oldest k3s image: $(cat "$FAKE_LOG")"
 grep -qF "ctr images rm docker.io/viptv/backend:old2" "$FAKE_LOG" || fail "prune did not remove the second oldest k3s image: $(cat "$FAKE_LOG")"
 grep -qF "podman image rm docker.io/viptv/backend:old1" "$FAKE_LOG" || fail "prune did not remove the oldest builder image: $(cat "$FAKE_LOG")"
+
+echo "gateway-image:"
+printf 'docker.io/%s\n' "$ref_g" > "$tmp/builder-images"
+run gateway-image
+[ "$code $out" = "0 sha256:0123456789abcdef" ] || fail "gateway-image returned ($code): $out"
+[ "$(cat "$FAKE_LOG")" = "podman image inspect --format {{.Id}} docker.io/$ref_g" ] ||
+    fail "gateway-image used more than the builder's store: $(cat "$FAKE_LOG")"
+: > "$tmp/builder-images"
+run gateway-image
+[ $code = 2 ] && grep -q "not in the builder's store; run: scripts/agents/k8s-dev.sh deploy-gateway" <<<"$out" ||
+    fail "gateway-image did not say how to restore a missing image ($code): $out"
 
 echo "a failed pin aborts the deploy without recording the new image:"
 be_rev=9999999999999999

@@ -4,8 +4,10 @@
 # <org>/.local-fast-disk, names a directory on a fast disk: a claim's parent
 # folder lives at <disk>/worktrees/<repo>-<n> and the documented <repo>-<n> path
 # is a symlink to it; gate and web-sync worktrees live at
-# <disk>/worktrees/<name>/<repo> with /tmp/viptv-wt/<name> as the symlink; and
-# heavy.sh puts TMPDIR at <disk>/tmp. Unconfigured, all keep today's paths.
+# <disk>/worktrees/<name>/<repo> with /tmp/viptv-wt/<name> as the symlink;
+# heavy.sh puts TMPDIR at <disk>/tmp; and docker-on-podman.sh keeps the gateway
+# contract test's images at <disk>/podman-contract. Unconfigured, all keep
+# today's paths.
 # Source after root.sh.
 # VIPTV_FAST_DISK_FILE and VIPTV_BACKEND_WT_ROOT are the test overrides.
 
