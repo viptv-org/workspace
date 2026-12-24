@@ -180,8 +180,9 @@ sooner:
 - `app`: `scripts/agents/app-batch-gate.sh` builds the release APK in its own
   worktree detached at the tested commit, then the published APK and web app
   from that worktree; a gradle run that fails on a Kotlin incremental
-  cache fault is rerun once with the clone's `build/kotlin` caches deleted, its
-  fault log kept as `<log>-cache-fault.log`. `backend`:
+  cache fault is rerun once with the clone's `build/kotlin` caches deleted, and one
+  that lost a Gradle lock or in which Android lint itself crashed is rerun once as
+  it is: a `gate: … retried` line says why and names the first log. `backend`:
   `scripts/agents/backend-batch-gate.sh` promotes on a green check; its local
   fallback runs the engine sync check, the full suite and the `live-runtime`
   compile in its own worktree;
