@@ -32,7 +32,8 @@ else
     portable=
 fi
 
-(cd "$app" && ./gradlew --max-workers=1 -Dorg.gradle.daemon.idletimeout=900000 :composeApp:createDistributable)
+(cd "$app" && ./gradlew --max-workers=1 -Dorg.gradle.daemon.idletimeout=900000 \
+    "-Pviptv.updateFallback=https://$KMP_HOSTNAME/updates/desktop/{slug}/update.json" :composeApp:createDistributable)
 image=$app/composeApp/build/compose/binaries/main/app/VIPTV
 launcher=$image/bin/VIPTV
 if [ ! -x "$launcher" ]; then
