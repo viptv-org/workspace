@@ -9,8 +9,10 @@
 #   dev-gateway.sh check <backend-dir>  deployed gateway == gateway origin/main,
 #                                       contains the backend's pinned gateway
 #                                       revision, and passes the backend's
-#                                       isolated gateway contract test
-#   dev-gateway.sh release <backend-dir>  sync, check, then update the dev backend
+#                                       isolated gateway contract test, run on
+#                                       the dev images' builder (rootless podman)
+#   dev-gateway.sh release <backend-dir>  sync, check, then update the dev backend;
+#                                       refuses a <backend-dir> behind origin/main
 #
 # Exit: 0 ok, 1 build or check failed, 2 setup problem.
 # GATE_DRY_RUN=1 fetches and compares but never moves the clone, builds, rolls
@@ -19,8 +21,9 @@
 # Overrides: DEV_GATEWAY_CHECKOUT (default <org>/playback-gateway),
 # DEV_GATEWAY_STATE (gateway env file `env`, REVISION, logs; default
 # ~/.local/state/viptv-gateway), DEV_GATEWAY_K8S (default k8s-dev.sh next to
-# this script), DEV_GATEWAY_DOCKER (docker for the contract test, default
-# "sudo docker"), DEV_BACKEND_UPDATE (default "<org>/.kmp-dev/kmp.sh update backend").
+# this script), DEV_GATEWAY_DOCKER (the contract test's docker command, default
+# lib/docker-on-podman.sh, which says where its images go), DEV_BACKEND_UPDATE
+# (default "<org>/.kmp-dev/kmp.sh update backend").
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
@@ -28,7 +31,7 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 checkout=${DEV_GATEWAY_CHECKOUT:-$ORG_ROOT/playback-gateway}
 state=${DEV_GATEWAY_STATE:-$HOME/.local/state/viptv-gateway}
 read -ra k8s <<<"${DEV_GATEWAY_K8S:-$here/k8s-dev.sh}"
-read -ra docker <<<"${DEV_GATEWAY_DOCKER:-sudo docker}"
+read -ra docker <<<"${DEV_GATEWAY_DOCKER:-$here/lib/docker-on-podman.sh}"
 dry=${GATE_DRY_RUN:-}
 export VIPTV_HEAVY_PRIORITY=1
 
@@ -86,7 +89,7 @@ cmd_check() {
         echo "dry run: gateway ${have:0:7} matches main and the backend pin; would run the backend's gateway contract test against the deployed image"
         return 0
     fi
-    image=$("${k8s[@]}" gateway-image 2>/dev/null)
+    image=$("${k8s[@]}" gateway-image)
     [ -n "$image" ] || { echo "gateway check: no deployed gateway image" >&2; return 2; }
     shim=$(mktemp -d) || return 2
     printf '#!/usr/bin/env bash\nexec %s "$@"\n' "${docker[*]}" > "$shim/docker"
@@ -99,8 +102,17 @@ cmd_check() {
     echo "gateway contract ok ${have:0:7}"
 }
 
+backend_current() {
+    local backend=$1
+    git_net -C "$backend" fetch -q origin main || { echo "backend: fetch failed in $backend" >&2; return 2; }
+    git -C "$backend" merge-base --is-ancestor origin/main HEAD && return 0
+    echo "backend: $backend is $(git -C "$backend" rev-list --count HEAD..origin/main) commit(s) behind origin/main; refusing. Fast-forward it first: git -C $backend merge --ff-only origin/main" >&2
+    return 2
+}
+
 cmd_release() {
     local backend=${1:?usage: dev-gateway.sh release <backend-dir>} update
+    backend_current "$backend" || return
     cmd_sync || return
     cmd_check "$backend" || { echo "dev backend not updated: it would talk to an incompatible gateway"; return 1; }
     read -ra update <<<"${DEV_BACKEND_UPDATE:-$ORG_ROOT/.kmp-dev/kmp.sh update backend}"
@@ -118,5 +130,5 @@ case "${1:-}" in
     sync) cmd_sync ;;
     check) cmd_check "${2:-}" ;;
     release) cmd_release "${2:-}" ;;
-    *) sed -n '2,22p' "$0"; exit 2 ;;
+    *) sed -n '2,26p' "$0"; exit 2 ;;
 esac

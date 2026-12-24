@@ -16,7 +16,7 @@
 #                                          from k3s and log one line when a Deployment
 #                                          has no ready pod or disk is near eviction;
 #                                          silent when all is well
-#   k8s-dev.sh gateway-image               deployed gateway image ID, loaded into docker
+#   k8s-dev.sh gateway-image               deployed gateway image ID, from the builder's store
 #   k8s-dev.sh ready [backend|gateway]     Deployment has a ready pod
 #   k8s-dev.sh restart [backend|gateway|all]
 #   k8s-dev.sh scale <replicas>            both Deployments
@@ -46,11 +46,7 @@ read -ra kubectl <<<"${K8S_DEV_KUBECTL:-kubectl}"
 read -ra sudo <<<"${K8S_DEV_SUDO:-sudo}"
 read -ra docker <<<"${K8S_DEV_DOCKER:-sudo docker}"
 read -ra builder <<<"${K8S_DEV_BUILDER:-podman}"
-# Dockerfiles name Docker Hub images by short name; podman resolves those only through a search list.
-registries=$(mktemp)
-trap 'rm -f "$registries"' EXIT
-printf 'unqualified-search-registries = ["docker.io"]\nshort-name-mode = "permissive"\n' > "$registries"
-export CONTAINERS_REGISTRIES_CONF=$registries
+export CONTAINERS_REGISTRIES_CONF=$here/lib/registries.conf
 read -ra ctr <<<"${K8S_DEV_CTR:-${K8S_DEV_SUDO:-sudo} k3s ctr -n k8s.io}"
 read -ra import <<<"${K8S_DEV_IMPORT:-${K8S_DEV_SUDO:-sudo} k3s ctr -n k8s.io images import -}"
 read -ra cloudflared <<<"${K8S_DEV_CLOUDFLARED:-cloudflared}"
@@ -371,12 +367,9 @@ cmd_ensure_images() {
 cmd_gateway_image() {
     local ref id
     ref=$(cat "$records/gateway-image" 2>/dev/null) || die "no gateway image recorded" 2
-    if ! id=$("${docker[@]}" image inspect -f '{{.Id}}' "$ref" 2>/dev/null); then
-        "${builder[@]}" save "docker.io/$ref" | "${docker[@]}" load >/dev/null ||
-            die "$ref is neither in docker nor in the builder's store" 2
-        id=$("${docker[@]}" image inspect -f '{{.Id}}' "$ref")
-    fi
-    echo "$id"
+    id=$("${builder[@]}" image inspect --format '{{.Id}}' "docker.io/$ref" 2>/dev/null) ||
+        die "$ref is not in the builder's store; $(rebuild_hint gateway "$ref" "$(recorded_revision gateway "$ref")")" 2
+    echo "sha256:${id#sha256:}"
 }
 
 cmd_ready() {
