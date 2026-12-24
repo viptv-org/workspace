@@ -400,6 +400,7 @@ checkout=$tmp/checkout
 git clone -q "$tmp/app.git" "$checkout"
 cat > "$checkout/gradlew" <<'SH'
 #!/usr/bin/env bash
+printf '%s\n' "$@" > gradle-args
 image=composeApp/build/compose/binaries/main/app/VIPTV
 mkdir -p "$image/bin" "$image/lib/app"
 printf '#!/bin/sh\n' > "$image/bin/VIPTV" && chmod +x "$image/bin/VIPTV"
@@ -408,6 +409,8 @@ SH
 chmod +x "$checkout/gradlew"
 "$agents/publish-desktop-update.sh" "$checkout" > "$tmp/out" 2>&1 || fail "exit $?"
 [ "$(served linux-x64)" = "1022 0.1.22+abcdef0 archive" ] || fail "Linux serves '$(served linux-x64)'"
+grep -Eq '^-Pviptv\.updateFallback=https://[^/{]+/updates/desktop/\{slug\}/update\.json$' "$checkout/gradle-args" ||
+    fail "the build got no update address of its own"
 tail -1 "$tmp/out" | grep -q '^published ' || fail "the last line does not name the published build"
 touch "$tmp/put-fails"
 "$agents/publish-desktop-update.sh" "$checkout" > "$tmp/out" 2>&1 && fail "a failed upload passed"
