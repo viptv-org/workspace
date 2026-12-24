@@ -2,8 +2,9 @@
 # Checks the gates' Kotlin cache recovery (lib/kotlin-cache.sh): a build that
 # fails on the incremental cache is retried once with the clone's build/kotlin
 # deleted and the retry's result is the gate's result, a real compile error is
-# reported once with its caches kept, other build output survives the clear, and
-# every gradle run a gate makes goes through gate_gradle.
+# reported once with its caches kept, other build output survives the clear, a
+# lost Gradle lock or a crash of Android lint itself is retried once with the
+# caches kept, and every gradle run a gate makes goes through gate_gradle.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -55,11 +56,32 @@ case $FAKE_MODE in
         echo "BUILD FAILED"
         exit 1 ;;
     broken) echo "BUILD FAILED"; exit 1 ;;
+    lint-unrelated)
+        echo "Execution failed for task ':androidApp:lintVitalAnalyzeQa'."
+        echo "> Could not resolve all files for configuration ':androidApp:qaRuntimeClasspath'."
+        echo "BUILD FAILED"
+        exit 1 ;;
     lock|lock-stuck|lock-source|lock-tests)
         [ "$FAKE_MODE$attempts" != lock2 ] || { echo "BUILD SUCCESSFUL"; exit 0; }
         [ "$FAKE_MODE" != lock-source ] || echo "e: file:///src/commonMain/kotlin/Broken.kt:3:1 unresolved reference: nope"
         [ "$FAKE_MODE" != lock-tests ] || echo "> There were failing tests. See the report"
         echo "> Timeout waiting to lock Build cache (/home/me/.gradle/caches/build-cache-1). It is currently in use by another process."
+        echo "BUILD FAILED"
+        exit 1 ;;
+    lint|lint-stuck|lint-source|lint-tests|lint-finding|lint-finding-crash)
+        [ "$FAKE_MODE$attempts" != lint2 ] || { echo "BUILD SUCCESSFUL"; exit 0; }
+        [ "$FAKE_MODE" != lint-source ] || echo "e: file:///src/commonMain/kotlin/Broken.kt:3:1 unresolved reference: nope"
+        [ "$FAKE_MODE" != lint-tests ] || echo "> There were failing tests. See the report"
+        echo "* What went wrong:"
+        case $FAKE_MODE in lint-finding*)
+            echo "Execution failed for task ':androidApp:lintVitalQa'."
+            echo "> Lint found ${FAKE_FINDING:?}" ;;
+        esac
+        [ "$FAKE_MODE" = lint-finding ] || {
+            echo "Execution failed for task ':androidApp:lintVitalAnalyzeQa'."
+            echo "> A failure occurred while executing com.android.build.gradle.internal.lint.AndroidLintWorkAction"
+            echo "   > Unexpected failure during lint analysis (this is a bug in lint or one of the libraries it depends on)"
+        }
         echo "BUILD FAILED"
         exit 1 ;;
     *) echo "BUILD SUCCESSFUL"; exit 0 ;;
@@ -70,7 +92,7 @@ chmod +x "$tmp/gradlew"
 # run_gate <mode>: runs the lib's gate_gradle the way a gate does, in the fake
 # clone with the fake gradle; leaves its exit code in $code.
 run_gate() {
-    rm -f "$tmp/attempts" "$tmp/desktopTest.log" "$tmp/desktopTest-cache-fault.log" "$tmp/desktopTest-lock-timeout.log"
+    rm -f "$tmp/attempts" "$tmp/desktopTest"*.log
     FAKE_MODE=$1 FAKE_ATTEMPTS=$tmp/attempts FAKE_CLONE=$clone \
         bash -c '. "$1/kotlin-cache.sh"; shift; gate_gradle "$@"' \
         _ "$here" "$clone" "$tmp/desktopTest.log" "$tmp/gradlew" --max-workers=1 \
@@ -151,6 +173,38 @@ for mode in lock-source lock-tests; do
     [ "$(attempts)" = 1 ] || fail "$mode ran the build $(attempts) time(s), expected 1"
 done
 echo "  retried once; a source error or a failing test beside it is not retried"
+
+echo "a crash of Android lint itself is retried once with the caches kept:"
+plant
+run_gate lint
+[ "$code" = 0 ] || fail "a lint crash still failed the gate: exit $code $(cat "$tmp/gate.out")"
+[ "$(attempts)" = 2 ] || fail "a lint crash ran the build $(attempts) time(s), expected 2"
+grep -q 'lint itself crashed.*retried' "$tmp/gate.out" || fail "the gate did not say it retried and why: $(cat "$tmp/gate.out")"
+grep -q 'this is a bug in lint' "$tmp/desktopTest-lint-crash.log" || fail "the lint crash's log was not kept"
+grep -q 'BUILD SUCCESSFUL' "$tmp/desktopTest.log" || fail "the retry's log is not the gate's log"
+[ -d "$clone/composeApp/build/kotlin" ] || fail "a lint crash deleted the Kotlin caches"
+run_gate lint-stuck
+[ "$code" = 1 ] || fail "a second lint crash exited $code, expected 1"
+[ "$(attempts)" = 2 ] || fail "a repeated lint crash ran the build $(attempts) time(s), expected 2"
+grep -q 'this is a bug in lint' "$tmp/desktopTest.log" || fail "the second crash is not in the gate's log"
+echo "  retried once; a second crash is RED"
+
+echo "a lint finding or any other real failure is not retried, beside a lint crash or not:"
+red_at_once() {
+    run_gate "$1"
+    [ "$code" = 1 ] || fail "$* exited $code, expected 1"
+    [ "$(attempts)" = 1 ] || fail "$* ran the build $(attempts) time(s), expected 1"
+    [ ! -s "$tmp/gate.out" ] || fail "$* said it retried: $(cat "$tmp/gate.out")"
+}
+for finding in "fatal errors while assembling a release target." "errors in the project; aborting build."; do
+    export FAKE_FINDING=$finding
+    red_at_once lint-finding "$finding"
+    red_at_once lint-finding-crash "$finding"
+done
+red_at_once lint-source
+red_at_once lint-tests
+red_at_once lint-unrelated
+echo "  RED after one attempt"
 
 logical_lines() {
     awk '
