@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks docker-on-podman.sh against a fake podman: image and parent IDs carry
 # sha256:, local tags lose localhost/, a tar context reaches podman as a
-# directory with its Dockerfile, short names resolve, and every other command
+# directory with its Dockerfile and is built without the layer cache, short names
+# resolve, and every other command
 # and exit status passes through; the images go to a store on the fast disk, or
 # in the gateway state directory without one, with the builder's own store
 # read-only next to it; tagging the gateway image first clears what an
@@ -23,8 +24,8 @@ case "$*" in
     "unshare printenv CONTAINERS_GRAPHROOT") [ -z "${FAKE_NO_STORE:-}" ] || exit 125; echo /builder/images; exit ;;
     "unshare du -sm "*) printf '%s\t%s\n' "${FAKE_STORE_MB:-10}" "$4"; exit ;;
 esac
-echo "${@:1:6}" > "$FAKE_DIR/store"
-shift 6
+echo "${@:1:8}" > "$FAKE_DIR/store"
+shift 8
 echo "$*" >> "$FAKE_DIR/log"
 case "$1 ${2:-}" in
     "image inspect")
@@ -82,7 +83,7 @@ run build --pull=false --build-arg A=b --file scripts/fixture.Dockerfile --tag f
 [ $code = 0 ] || fail "the build exited $code: $(cat "$tmp/err")"
 [ "$(cat "$tmp/dockerfile" "$tmp/source")" = $'FROM rust\ncode' ] || fail "podman did not get the Dockerfile and sources from the tar"
 context=$(cat "$tmp/context")
-[ "$(cat "$tmp/log")" = "build --pull=false --build-arg A=b --file $context/scripts/fixture.Dockerfile --tag fixture:one $context" ] ||
+[ "$(cat "$tmp/log")" = "build --layers=false --pull=false --build-arg A=b --file $context/scripts/fixture.Dockerfile --tag fixture:one $context" ] ||
     fail "the build arguments changed: $(cat "$tmp/log")"
 grep -q '^unqualified-search-registries = \["docker.io"\]$' "$tmp/registries" || fail "short image names have no search list"
 FAKE_BUILD_EXIT=3 run build --file scripts/fixture.Dockerfile - < "$tmp/context.tar"
@@ -99,7 +100,7 @@ run wait some-container
 [ "$code $out" = "7 101" ] || fail "an exit status did not pass through ($code): $out"
 
 echo "store:"
-used() { [ "$(cat "$tmp/store")" = "--root $1 --runroot $tmp/run/${1##*/} --storage-opt additionalimagestore=/builder/images" ] || fail "$2: $(cat "$tmp/store")"; }
+used() { [ "$(cat "$tmp/store")" = "--root $1 --runroot $tmp/run/${1##*/} --storage-opt additionalimagestore=/builder/images --storage-opt overlay.mountopt=volatile" ] || fail "$2: $(cat "$tmp/store")"; }
 used "$tmp/fast/podman-contract" "with a fast disk the images go to"
 VIPTV_FAST_DISK='' VIPTV_FAST_DISK_FILE=$tmp/none run logs some-container
 used "$tmp/state/podman-contract" "without a fast disk the images go to"

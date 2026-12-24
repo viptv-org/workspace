@@ -2,7 +2,9 @@
 # The docker commands of the backend's gateway contract test, on the builder of
 # the dev images (K8S_DEV_BUILDER, default rootless podman). It covers only what
 # podman does differently: image IDs without "sha256:", local tags listed under
-# localhost/, no tar build context on stdin, no Docker Hub short names.
+# localhost/, no tar build context on stdin, no Docker Hub short names, a layer
+# cache that keeps a LABEL whose build argument changed, and a "wait" that lasts
+# until the unmount has flushed the whole disk unless the mount is volatile.
 #
 # The builder's images are read-only here. What the test writes goes to a store
 # of its own: <fast disk>/podman-contract (lib/worktree-disk.sh), else
@@ -22,7 +24,7 @@ disk=$(fast_disk) || disk=${DEV_GATEWAY_STATE:-$HOME/.local/state/viptv-gateway}
 store=${DEV_GATEWAY_STORE:-$disk/podman-contract}
 in_store() {
     "${builder[@]}" --root "$store" --runroot "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${store##*/}" \
-        --storage-opt "additionalimagestore=$images" "$@"
+        --storage-opt "additionalimagestore=$images" --storage-opt overlay.mountopt=volatile "$@"
 }
 
 inspect_image() {
@@ -40,7 +42,7 @@ build_from_tar() (
     for i in "${!args[@]}"; do
         [ "${args[i]}" != --file ] || args[i + 1]=$ctx/${args[i + 1]}
     done
-    in_store "${args[@]}" "$ctx"
+    in_store build --layers=false "${args[@]:1}" "$ctx"
 )
 
 clear_leftovers() {

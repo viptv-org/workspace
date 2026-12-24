@@ -50,7 +50,7 @@ EOF
 cat > "$tmp/bin/podman" <<'EOF'
 #!/usr/bin/env bash
 [ "$1" != unshare ] || { echo /builder/images; exit; }
-echo "podman ${*:7}" >> "$FAKE_LOG"
+echo "podman ${*:9}" >> "$FAKE_LOG"
 EOF
 cat > "$tmp/bin/sudo" <<'EOF'
 #!/usr/bin/env bash

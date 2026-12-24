@@ -103,7 +103,8 @@ read `docs/agents/work-brief.md`.
 
 - The owner's shell is fish: write helper scripts to a file and run them with
   bash. Redirect noisy output to a file and read it back.
-- Docker needs `sudo` (passwordless).
+- Docker needs `sudo` (passwordless). The dev images and the backend's gateway
+  contract test don't use it: they run on rootless podman.
 - The KMP dev instance (backend, gateway) runs in the k3s namespace `viptv`,
   driven by `scripts/agents/k8s-dev.sh` and the ignored `.kmp-dev/kmp.sh`.
   `k8s-dev.sh ensure-images` restores evicted images and reports a deployment
