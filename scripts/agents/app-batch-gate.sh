@@ -88,6 +88,9 @@ prepare_run() {
     kmp="$run/kmp/kmp.sh"
     "$WS_ROOT/scripts/agents/lib/prune-targets.sh" || true
     "$WS_ROOT/scripts/agents/lib/prune-tmp.sh" || true
+    # The detached trim must not inherit the gate lock on fd 8.
+    GRADLE_CACHE_TRIM_WRAPPER=$wt/gradle/wrapper/gradle-wrapper.properties \
+        "$WS_ROOT/scripts/agents/lib/prune-gradle-cache.sh" >> "$run/gradle-cache-trim.log" 2>&1 </dev/null 8>&- &
     export RUSTUP_TOOLCHAIN=1.98.0 JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 LC_ALL=C VIPTV_PLAYBACK_GATEWAY=$ORG_ROOT/playback-gateway
     prepared=$sha
 }
