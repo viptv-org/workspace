@@ -9,8 +9,10 @@
 # the named tunnel and never deletes it; deploy pins imported images and still
 # prunes old ones; gateway-image reads the image ID from the builder alone;
 # ensure-images restores missing images from the builder or the recorded commit,
-# reports unready deployments and disk near the kubelet limit, and stays silent
-# when all is well.
+# reports unready deployments, disk near the kubelet limit and stalled disk
+# writes, and stays silent when all is well; deploy waits out a disk write stall
+# before touching records or the Deployment and fails without changing them if
+# it persists; the restore after a failed rollout never waits for the disk.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 script=$here/../k8s-dev.sh
@@ -70,6 +72,12 @@ case "$args" in
     *" get deploy backend "*"readyReplicas"*) echo "${FAKE_BACKEND_READY:-${FAKE_READY:-1}}" ;;
     *" get deploy gateway "*"readyReplicas"*) echo "${FAKE_GATEWAY_READY:-${FAKE_READY:-1}}" ;;
     *" get deploy "*"readyReplicas"*) echo "${FAKE_READY:-1}" ;;
+    *" rollout status "*)
+        if [ -n "${FAKE_ROLLOUT_FAIL:-}" ] && [ ! -e "$FAKE_DIR/rollout-failed-once" ]; then
+            touch "$FAKE_DIR/rollout-failed-once"
+            [ -z "${FAKE_ROLLOUT_FAIL_STALLS:-}" ] || cp "$FAKE_DIR/stalled.vmstat" "$FAKE_DIR/vmstat"
+            exit 1
+        fi ;;
     *" get pods -o jsonpath="*) [ -f "$FAKE_DIR/pods.txt" ] && cat "$FAKE_DIR/pods.txt" ;;
     *" delete pod "*)
         pod=$(sed -E 's/.* delete pod ([^ ]+).*/\1/' <<<"$args")
@@ -171,6 +179,14 @@ case "$1" in
 esac
 exit 0
 EOF
+cat > "$tmp/bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+echo "sleep $*" >> "$FAKE_LOG"
+if [ -n "${FAKE_SLEEP_CLEAR_VMSTAT:-}" ] && [ ! -e "$FAKE_DIR/cleared-once" ]; then
+    touch "$FAKE_DIR/cleared-once"
+    cp "$FAKE_DIR/calm.vmstat" "$FAKE_DIR/vmstat"
+fi
+EOF
 chmod +x "$tmp/bin/"*
 for t in docker systemctl; do ln -s "$tmp/bin/log" "$tmp/bin/$t"; done
 printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"1Mi"}}}\n' > "$tmp/configz.json"
@@ -179,13 +195,23 @@ python3 -I -c 'import sqlite3, sys
 sqlite3.connect(sys.argv[1]).executescript("create table t(x); insert into t values (1), (2);")' "$tmp/pv/data/viptv.sqlite"
 rows() { python3 -I -c 'import sqlite3, sys
 print(sqlite3.connect(sys.argv[1]).execute("select count(*) from t").fetchone()[0])' "$1"; }
+calm_vmstat() {
+    printf 'nr_dirty 100\nnr_writeback 20\nnr_dirty_background_threshold 600\nnr_dirty_threshold 1200\n' > "$tmp/calm.vmstat"
+    cp "$tmp/calm.vmstat" "$tmp/vmstat"
+}
+stalled_vmstat() {
+    printf 'nr_dirty 1600\nnr_writeback 100\nnr_dirty_background_threshold 600\nnr_dirty_threshold 1200\n' > "$tmp/stalled.vmstat"
+    cp "$tmp/stalled.vmstat" "$tmp/vmstat"
+}
+calm_vmstat
 export PATH=$tmp/bin:$PATH
 now=1767225600 disk_total=200 disk_free=100
 
 export TMPDIR=$tmp/tmpdir FAKE_LOG=$tmp/log FAKE_DIR=$tmp K8S_DEV_CONFIG=$tmp/config.env DEV_GATEWAY_STATE=$gateway_state \
     K8S_DEV_KUBECTL=$tmp/bin/kubectl K8S_DEV_SUDO=$tmp/bin/sudo K8S_DEV_DOCKER=$tmp/bin/docker K8S_DEV_BUILDER=$tmp/bin/podman \
     K8S_DEV_CTR=$tmp/bin/ctr K8S_DEV_IMPORT=$tmp/bin/import K8S_DEV_CLOUDFLARED=$tmp/bin/cloudflared K8S_DEV_SYSTEMCTL=$tmp/bin/systemctl \
-    K8S_DEV_NOW=$now K8S_DEV_DISK_TOTAL_BYTES=$((disk_total * 1024 ** 3)) K8S_DEV_DISK_FREE_BYTES=$((disk_free * 1024 ** 3))
+    K8S_DEV_NOW=$now K8S_DEV_DISK_TOTAL_BYTES=$((disk_total * 1024 ** 3)) K8S_DEV_DISK_FREE_BYTES=$((disk_free * 1024 ** 3)) \
+    K8S_DEV_VMSTAT=$tmp/vmstat K8S_DEV_DIRTY_WAIT=4 K8S_DEV_DIRTY_POLL=1
 run() { : > "$FAKE_LOG"; out=$(timeout 30 "$script" "$@" 2>&1); code=$?; }
 
 echo "tracked manifests carry no private values:"
@@ -326,8 +352,9 @@ ls -d "$state"/data.pre-rollback-* >/dev/null 2>&1 || fail "rollback overwrote t
 [ "$(rows "$state/data/viptv.sqlite")" = 2 ] || fail "rollback did not copy the cluster database back to the host"
 
 reset_records() {
-    rm -f "$state/k8s"/*-revision "$state/k8s"/*-unready-since "$tmp/pods.txt"
+    rm -f "$state/k8s"/*-revision "$state/k8s"/*-unready-since "$tmp/pods.txt" "$tmp/cleared-once" "$tmp/rollout-failed-once"
     printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"1Mi"}}}\n' > "$tmp/configz.json"
+    calm_vmstat
 }
 ref_b=viptv/backend:111111111111-aaaaaaaa
 ref_g=viptv/playback-gateway:222222222222
@@ -463,6 +490,22 @@ run ensure-images
 [ $code = 0 ] || fail "ensure-images exited $code: $out"
 [ -z "$out" ] || fail "disk above the warning line still alerted: $out"
 
+echo "ensure-images reports stalled disk writes next to the disk alert:"
+reset_records
+printf '%s\n' "$ref_b" > "$state/k8s/backend-image"
+printf '%s\n' "$ref_g" > "$state/k8s/gateway-image"
+printf 'docker.io/%s\ndocker.io/%s\n' "$ref_b" "$ref_g" > "$tmp/ctr-images"
+printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"%sMi"}}}\n' "$(( (disk_free + 2) * 1024 ))" > "$tmp/configz.json"
+stalled_vmstat
+run ensure-images
+[ $code = 0 ] || fail "ensure-images exited $code: $out"
+[ "$out" = "k8s-dev: disk free ${disk_free}.0 GiB at or below the kubelet eviction limit $((disk_free + 2)).0 GiB (nodefs.available $(( (disk_free + 2) * 1024 ))Mi on threaderipper-server-nvme); disk write backlog 1700 pages (nr_dirty 1600 + nr_writeback 100) above 900 (between nr_dirty_background_threshold 600 and nr_dirty_threshold 1200)" ] ||
+    fail "the disk and stall alerts are unclear: $out"
+calm_vmstat
+printf '{"kubeletconfig":{"evictionHard":{"nodefs.available":"1Mi"}}}\n' > "$tmp/configz.json"
+run ensure-images
+[ $code = 0 ] && [ -z "$out" ] || fail "calm disk writes still alerted: $out"
+
 echo "deploy pins the imported image and still prunes old ones:"
 reset_records
 printf 'viptv/backend:old1\nviptv/backend:old2\nviptv/backend:old3\nviptv/backend:old4\n' > "$state/k8s/backend-history"
@@ -482,6 +525,93 @@ grep -qF "ctr images label docker.io/$ref_b io.cri-containerd.pinned=pinned" "$F
 grep -qF "ctr images rm docker.io/viptv/backend:old1" "$FAKE_LOG" || fail "prune did not remove the oldest k3s image: $(cat "$FAKE_LOG")"
 grep -qF "ctr images rm docker.io/viptv/backend:old2" "$FAKE_LOG" || fail "prune did not remove the second oldest k3s image: $(cat "$FAKE_LOG")"
 grep -qF "podman image rm docker.io/viptv/backend:old1" "$FAKE_LOG" || fail "prune did not remove the oldest builder image: $(cat "$FAKE_LOG")"
+
+echo "deploy waits while disk writes are stalled, then deploys when they clear:"
+reset_records
+printf '%s\n' "$ref_g" > "$state/k8s/gateway-image"
+printf '%s\n' "$ref_g" > "$state/k8s/gateway-history"
+printf 'viptv/backend:previous\n' > "$state/k8s/backend-image"
+printf 'previous-revision\n' > "$state/k8s/backend-revision"
+printf 'viptv/backend:previous\n' > "$state/k8s/backend-history"
+: > "$tmp/ctr-images"
+: > "$tmp/builder-images"
+rm -f "$tmp"/applied-* "$tmp/cleared-once"
+be_rev=1111aaaa1111aaaa
+ref_b=viptv/backend:${be_rev:0:12}-$(sha256sum "$tmp/deploy/viptv-server" | cut -c1-8)
+stalled_vmstat
+FAKE_SLEEP_CLEAR_VMSTAT=1 run deploy-backend "$tmp/deploy/viptv-server" "$be_rev"
+[ $code = 0 ] || fail "deploy with a clearing disk stall exited $code: $out"
+grep -q 'disk write backlog 1700 pages' <<<"$out" && grep -q 'waiting up to 4s' <<<"$out" ||
+    fail "the waiting deploy did not say why it waited: $out"
+grep -qx 'sleep 1' "$FAKE_LOG" || fail "the stalled deploy did not wait: $(cat "$FAKE_LOG")"
+[ "$(cat "$state/k8s/backend-image")" = "$ref_b" ] || fail "the waited deploy recorded $(cat "$state/k8s/backend-image")"
+[ "$(cat "$state/k8s/backend-revision")" = "$be_rev" ] || fail "the waited deploy recorded revision $(cat "$state/k8s/backend-revision")"
+[ -n "$(ls "$tmp"/applied-* 2>/dev/null)" ] || fail "the waited deploy did not apply the Deployment"
+
+echo "a deploy refused by a stalled disk leaves records and the Deployment untouched:"
+reset_records
+printf '%s\n' "$ref_g" > "$state/k8s/gateway-image"
+printf '%s\n' "$ref_b" > "$state/k8s/backend-image"
+printf '%s\n' "$be_rev" > "$state/k8s/backend-revision"
+printf '%s\n' "$ref_b" > "$state/k8s/backend-history"
+rm -f "$tmp"/applied-* "$tmp/cleared-once"
+stalled_vmstat
+refused_rev=2222bbbb2222bbbb
+refused_ref=viptv/backend:${refused_rev:0:12}-$(sha256sum "$tmp/deploy/viptv-server" | cut -c1-8)
+run deploy-backend "$tmp/deploy/viptv-server" "$refused_rev"
+[ $code != 0 ] || fail "a permanently stalled deploy succeeded: $out"
+grep -q 'still stalled after 4s' <<<"$out" || fail "the refused deploy did not say the disk stayed stalled: $out"
+[ "$(cat "$state/k8s/backend-image")" = "$ref_b" ] || fail "a refused deploy recorded $(cat "$state/k8s/backend-image")"
+[ "$(cat "$state/k8s/backend-revision")" = "$be_rev" ] || fail "a refused deploy recorded revision $(cat "$state/k8s/backend-revision")"
+[ "$(cat "$state/k8s/backend-history")" = "$ref_b" ] || fail "a refused deploy changed the history: $(cat "$state/k8s/backend-history")"
+[ -z "$(ls "$tmp"/applied-* 2>/dev/null)" ] || fail "a refused deploy applied the Deployment"
+grep -qE ' rollout status | apply -f ' "$FAKE_LOG" && fail "a refused deploy touched the Deployment: $(cat "$FAKE_LOG")"
+
+echo "the next deploy of the refused revision works once disk writes are calm:"
+calm_vmstat
+run deploy-backend "$tmp/deploy/viptv-server" "$refused_rev"
+[ $code = 0 ] || fail "the retried deploy exited $code: $out"
+[ "$(cat "$state/k8s/backend-image")" = "$refused_ref" ] || fail "the retried deploy recorded $(cat "$state/k8s/backend-image")"
+ref_b=$refused_ref be_rev=$refused_rev
+[ "$(cat "$state/k8s/backend-revision")" = "$be_rev" ] || fail "the retried deploy recorded revision $(cat "$state/k8s/backend-revision")"
+
+calm_vmstat
+echo "a vmstat without the dirty thresholds deploys as before:"
+reset_records
+printf '%s\n' "$ref_g" > "$state/k8s/gateway-image"
+printf '%s\n' "$ref_b" > "$state/k8s/backend-image"
+printf '%s\n' "$be_rev" > "$state/k8s/backend-revision"
+rm -f "$tmp"/applied-*
+printf 'nr_dirty 999999\nnr_writeback 999999\n' > "$tmp/vmstat"
+missing_rev=3333cccc3333cccc
+missing_ref=viptv/backend:${missing_rev:0:12}-$(sha256sum "$tmp/deploy/viptv-server" | cut -c1-8)
+run deploy-backend "$tmp/deploy/viptv-server" "$missing_rev"
+[ $code = 0 ] || fail "a deploy without vmstat fields exited $code: $out"
+grep -q 'disk write backlog' <<<"$out" && fail "a deploy without vmstat fields reported a stall: $out"
+grep -qx 'sleep 1' "$FAKE_LOG" && fail "a deploy without vmstat fields waited: $(cat "$FAKE_LOG")"
+[ "$(cat "$state/k8s/backend-image")" = "$missing_ref" ] || fail "the deploy without vmstat fields recorded $(cat "$state/k8s/backend-image")"
+ref_b=$missing_ref be_rev=$missing_rev
+
+echo "a failed rollout restores the previous image without waiting for the disk:"
+reset_records
+printf '%s\n' "$ref_g" > "$state/k8s/gateway-image"
+printf 'viptv/backend:keepprevious\n' > "$state/k8s/backend-image"
+printf 'keep-revision\n' > "$state/k8s/backend-revision"
+printf 'viptv/backend:keepprevious\n' > "$state/k8s/backend-history"
+rm -f "$tmp"/applied-* "$tmp"/rollout-failed-once "$tmp/cleared-once"
+calm_vmstat
+fail_rev=4444dddd4444dddd
+fail_ref=viptv/backend:${fail_rev:0:12}-$(sha256sum "$tmp/deploy/viptv-server" | cut -c1-8)
+FAKE_ROLLOUT_FAIL=1 FAKE_ROLLOUT_FAIL_STALLS=1 run deploy-backend "$tmp/deploy/viptv-server" "$fail_rev"
+[ $code != 0 ] || fail "a failed rollout succeeded: $out"
+grep -q 'restoring viptv/backend:keepprevious' <<<"$out" || fail "the failed rollout did not restore the previous image: $out"
+[ "$(cat "$state/k8s/backend-image")" = "viptv/backend:keepprevious" ] || fail "a failed rollout kept $(cat "$state/k8s/backend-image")"
+[ "$(cat "$state/k8s/backend-revision")" = "keep-revision" ] || fail "a failed rollout kept revision $(cat "$state/k8s/backend-revision")"
+[ "$(grep -c 'kubectl -n viptv rollout status deploy/backend' "$FAKE_LOG")" = 2 ] || fail "the failed rollout did not retry the restored Deployment: $(cat "$FAKE_LOG")"
+grep -q 'keepprevious' "$tmp"/applied-* || fail "the failed rollout did not apply the restored image"
+grep -q 'waiting up to' <<<"$out" && fail "the restore waited for the disk: $out"
+grep -qx 'sleep 1' "$FAKE_LOG" && fail "the restore slept for the disk: $(cat "$FAKE_LOG")"
+ref_b=viptv/backend:keepprevious be_rev=keep-revision
 
 echo "gateway-image:"
 printf 'docker.io/%s\n' "$ref_g" > "$tmp/builder-images"

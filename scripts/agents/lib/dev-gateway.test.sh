@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Checks dev-gateway.sh against scratch git repos, a fake k8s-dev.sh and a fake
 # docker: sync rolls out only when playback-gateway main is ahead of the
-# deployed revision, starts a stopped gateway, keeps the old revision when a build fails and never
-# moves anything in a dry run; check refuses a gateway behind main or behind the
+# deployed revision, starts a stopped gateway, keeps the old revision when a deploy fails and
+# retries it on the next sync, and never moves anything in a dry run; check refuses a gateway behind main or behind the
 # backend's pin and runs the backend's contract test on the deployed image, on
 # podman by default; release refuses a backend clone behind origin/main and
 # updates the dev backend only after a passing check; and the backend
@@ -105,16 +105,19 @@ FAKE_RUNNING=0 run sync
 grep -q "^k8s apply$" "$FAKE_LOG" && grep -q "^k8s restart gateway$" "$FAKE_LOG" || fail "a stopped gateway was not started: $(cat "$FAKE_LOG")"
 grep -q "^k8s deploy-gateway" "$FAKE_LOG" && fail "starting a stopped current gateway rebuilt it"
 
-echo "a failed build keeps the deployed revision:"
+echo "a failed rollout keeps the deployed revision and the next sync retries it:"
 c3=$(commit c3)
 FAKE_BUILD_FAIL=1 run sync
-[ $code = 1 ] || fail "a failed build exited $code: $out"
-[ "$(cat "$state/REVISION")" = "$c2" ] || fail "a failed build recorded $(cat "$state/REVISION")"
+[ $code = 1 ] || fail "a failed rollout exited $code: $out"
+grep -q 'rollout failed' <<<"$out" || fail "a failed rollout was reported as something else: $out"
+[ "$(cat "$state/REVISION")" = "$c2" ] || fail "a failed rollout recorded $(cat "$state/REVISION")"
 
 echo "check:"
 run check "$backend"
 [ $code = 1 ] && grep -q 'DRIFT.*main' <<<"$out" || fail "a gateway behind main passed the check ($code): $out"
 run sync
+[ $code = 0 ] || fail "the sync after a failed rollout exited $code: $out"
+grep -q "^k8s deploy-gateway $tmp/gateway $c3$" "$FAKE_LOG" || fail "the next sync did not retry the rollout: $(cat "$FAKE_LOG")"
 [ "$(cat "$state/REVISION")" = "$c3" ] || fail "the retried sync did not deploy main"
 run check "$backend"
 [ $code = 0 ] || fail "a current gateway failed the check ($code): $out"
