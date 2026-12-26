@@ -17,7 +17,12 @@
 #                                       passes that contract test; a main that
 #                                       moved on during the build is reported and
 #                                       waits for the next sync or gate; refuses a
-#                                       <backend-dir> behind origin/main
+#                                       <backend-dir> behind origin/main. The
+#                                       update builds whatever the backend's main
+#                                       is by then, so a commit it moved to is
+#                                       tested again, and when that fails the
+#                                       tested commit is put back: the last line
+#                                       names the deployed commit.
 #
 # Exit: 0 ok, 1 build or check failed, 2 setup problem.
 # GATE_DRY_RUN=1 fetches and compares but never moves the clone, builds, rolls
@@ -122,10 +127,30 @@ backend_current() {
     return 2
 }
 
+# deploy_tested <backend-dir> <sha> <kmp>: build and restart the dev backend from
+# <sha>, and leave the clone on its branch at origin/main so the next release has a
+# commit it can test.
+deploy_tested() {
+    local backend=$1 sha=$2 kmp=$3 branch
+    branch=$(git -C "$backend" symbolic-ref -q --short HEAD) || branch=main
+    git -C "$backend" checkout -q --detach "$sha" || return 1
+    "$kmp" backup "release-${sha:0:7}" >> "$state/backend-update.log" 2>&1
+    if ! "$kmp" build backend >> "$state/backend-update.log" 2>&1 ||
+        ! "$kmp" restart backend >> "$state/backend-update.log" 2>&1; then
+        echo "dev backend: could not put the tested ${sha:0:7} back (see $state/backend-update.log)"
+        git -C "$backend" checkout -q "$branch"
+        return 1
+    fi
+    git -C "$backend" checkout -q "$branch" || return 1
+    git_net -C "$backend" fetch -q origin "$branch" || return 1
+    git -C "$backend" merge --ff-only -q "origin/$branch"
+}
+
 cmd_release() {
-    local backend=${1:?usage: dev-gateway.sh release <backend-dir>} update have want
+    local backend=${1:?usage: dev-gateway.sh release <backend-dir>} update have want tested deployed
     backend_current "$backend" || return
     cmd_sync || return
+    tested=$(git -C "$backend" rev-parse HEAD)
     compatible "$backend" || { echo "dev backend not updated: it would talk to an incompatible gateway"; return 1; }
     if [ -z "$dry" ]; then
         have=$(deployed)
@@ -141,7 +166,18 @@ cmd_release() {
     exec 7>&-   # the update syncs the gateway itself and would wait on this lock
     "${update[@]}" > "$state/backend-update.log" 2>&1 ||
         { echo "dev backend update failed (see $state/backend-update.log)"; return 1; }
-    echo "dev backend updated"
+    deployed=$(git -C "$backend" rev-parse HEAD)
+    if [ "$deployed" != "$tested" ]; then
+        echo "backend main moved to ${deployed:0:7} during the contract test of ${tested:0:7}; testing what went out"
+        if ! compatible "$backend"; then
+            echo "dev backend ${deployed:0:7} failed the gateway contract test; putting the tested ${tested:0:7} back"
+            deploy_tested "$backend" "$tested" "${update[0]}" || return 1
+            echo "dev backend updated to $tested"
+            return 1
+        fi
+        tested=$deployed
+    fi
+    echo "dev backend updated to $tested"
 }
 
 mkdir -p "$state" || exit 2
@@ -150,5 +186,5 @@ case "${1:-}" in
     sync) cmd_sync ;;
     check) cmd_check "${2:-}" ;;
     release) cmd_release "${2:-}" ;;
-    *) sed -n '2,31p' "$0"; exit 2 ;;
+    *) sed -n '2,36p' "$0"; exit 2 ;;
 esac

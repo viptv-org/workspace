@@ -50,7 +50,13 @@ cat > "$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$FAKE_LOG"
 case "$*" in
-    contract*) echo "contract ${VIPTV_HEAVY_PRIORITY:-none}" >> "$FAKE_PRIORITY"; [ -z "${FAKE_CONTRACT_FAIL:-}" ] ;;
+    contract*)
+        echo "contract ${VIPTV_HEAVY_PRIORITY:-none}" >> "$FAKE_PRIORITY"
+        n=$(( $(cat "$FAKE_CONTRACT_CALLS" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE_CONTRACT_CALLS"
+        [ -z "${FAKE_MOVES_BACKEND:-}" ] || "$FAKE_MOVES_BACKEND"
+        [ -z "${FAKE_CONTRACT_FAIL:-}" ] || exit 1
+        [ -z "${FAKE_CONTRACT_FAIL_SECOND:-}" ] || [ "$n" -lt 2 ] || exit 1
+        ;;
 esac
 EOF
 cat > "$tmp/bin/podman" <<'EOF'
@@ -75,8 +81,16 @@ pin "$c1"
 printf '#!/usr/bin/env bash\ndocker contract "$1"\n' > "$backend/scripts/check-gateway-container.sh"
 cat > "$tmp/update" <<EOF
 #!/usr/bin/env bash
-echo updated >> "$tmp/update.log"
-timeout 10 "$script" sync >> "$tmp/update.log" 2>&1 || echo "nested sync failed" >> "$tmp/update.log"
+case "\${1:-update}" in
+    update)
+        echo "updated \$(git -C "$backend" rev-parse --short HEAD)" >> "$tmp/update.log"
+        git -C "$backend" fetch -q origin main && git -C "$backend" merge -q --ff-only origin/main >> "$tmp/update.log" 2>&1
+        echo "built \$(git -C "$backend" rev-parse HEAD)" >> "$tmp/update.log"
+        timeout 10 "$script" sync >> "$tmp/update.log" 2>&1 || echo "nested sync failed" >> "$tmp/update.log" ;;
+    build) echo "building \$(git -C "$backend" rev-parse HEAD)" >> "$tmp/update.log" ;;
+    restart) echo "restarting \$(git -C "$backend" rev-parse HEAD)" >> "$tmp/update.log" ;;
+    backup) echo "backup \$2 at \$(git -C "$backend" rev-parse HEAD)" >> "$tmp/update.log" ;;
+esac
 EOF
 chmod +x "$tmp/update"
 cat > "$tmp/move-main" <<EOF
@@ -90,7 +104,7 @@ chmod +x "$tmp/move-main"
 
 unset VIPTV_HEAVY_PRIORITY
 export FAKE_LOG=$tmp/docker.log FAKE_PRIORITY=$tmp/priority VIPTV_HEAVY_SLOT=test DEV_GATEWAY_CHECKOUT=$tmp/gateway DEV_GATEWAY_STATE=$state \
-    DEV_GATEWAY_K8S=$tmp/bin/k8s DEV_GATEWAY_DOCKER=$tmp/bin/docker DEV_BACKEND_UPDATE=$tmp/update
+    DEV_GATEWAY_K8S=$tmp/bin/k8s DEV_GATEWAY_DOCKER=$tmp/bin/docker DEV_BACKEND_UPDATE=$tmp/update FAKE_BACKEND=$backend FAKE_CONTRACT_CALLS=$tmp/contract-calls
 run() { : > "$FAKE_LOG"; out=$(timeout 30 "$script" "$@" 2>&1); code=$?; }
 head_of() { git -C "$tmp/gateway" rev-parse HEAD; }
 
@@ -224,6 +238,43 @@ rm -f "$tmp/update.log" "$tmp/moved"
 FAKE_CONTRACT_FAIL=1 FAKE_MOVES_MAIN=$tmp/move-main run release "$backend"
 [ $code = 1 ] && grep -q 'DRIFT.*contract' <<<"$out" || fail "a failing contract test during a build passed ($code): $out"
 [ ! -e "$tmp/update.log" ] || fail "release updated the dev backend after a failing contract test"
+
+echo "the commit that goes out is the commit the contract test saw:"
+git clone -q "$tmp/backend-origin.git" "$tmp/backend-seed" 2>/dev/null
+git -C "$backend" fetch -q origin main && git -C "$backend" merge -q --ff-only origin/main
+pin "$c1"
+# move_backend <message>: a backend main commit appears while the contract test runs.
+move_backend() {
+    printf '#!/usr/bin/env bash\n[ ! -e %q ] || exit 0\n: > %q\ngit -c user.name=t -c user.email=t@example.invalid -C %q commit -q --allow-empty -m %q &&\n    git -C %q push -q origin HEAD:main\n' \
+        "$tmp/backend-moved" "$tmp/backend-moved" "$tmp/backend-seed" "$1" "$tmp/backend-seed" > "$tmp/move-backend"
+    chmod +x "$tmp/move-backend"
+}
+
+rm -f "$tmp/update.log" "$tmp/backend-moved" "$tmp/contract-calls"
+move_backend "merged during the contract test"
+tested=$(git -C "$backend" rev-parse HEAD)
+FAKE_MOVES_BACKEND=$tmp/move-backend run release "$backend"
+moved=$(git -C "$tmp/backend-seed" rev-parse HEAD)
+[ $code = 0 ] || fail "release with a backend main that moved exited $code: $out"
+[ "$(grep -c '^contract' "$FAKE_LOG")" = 2 ] || fail "the contract test ran $(grep -c '^contract' "$FAKE_LOG") times, expected twice: $(cat "$FAKE_LOG")"
+grep -qE "backend main moved to ${moved:0:7} during the contract test of ${tested:0:7}" <<<"$out" ||
+    fail "release did not say which commit went out untested: $out"
+grep -q "dev backend updated to $moved" <<<"$out" || fail "release did not name the deployed commit: $out"
+[ "$(git -C "$backend" rev-parse HEAD)" = "$moved" ] || fail "the clone is not at main's $moved"
+
+rm -f "$tmp/update.log" "$tmp/backend-moved" "$tmp/contract-calls"
+move_backend "merged during the second contract test"
+second=$(git -C "$backend" rev-parse HEAD)
+FAKE_MOVES_BACKEND=$tmp/move-backend FAKE_CONTRACT_FAIL_SECOND=1 run release "$backend"
+third=$(git -C "$tmp/backend-seed" rev-parse HEAD)
+[ $code = 1 ] || fail "release whose tested commit failed the contract test exited $code: $out"
+grep -qE "dev backend ${third:0:7} failed the gateway contract test; putting the tested ${second:0:7} back" <<<"$out" ||
+    fail "release did not put the tested commit back: $out"
+grep -q "dev backend updated to $second" <<<"$out" || fail "release did not name the commit it put back: $out"
+grep -q "^building $second$" "$tmp/update.log" || fail "the tested commit was not built: $(cat "$tmp/update.log")"
+grep -q "^restarting $second$" "$tmp/update.log" || fail "the tested commit was not restarted: $(cat "$tmp/update.log")"
+grep -q "^backup release-${second:0:7} at $second$" "$tmp/update.log" || fail "the tested commit was not backed up first: $(cat "$tmp/update.log")"
+[ "$(git -C "$backend" rev-parse HEAD)" = "$third" ] || fail "the clone was left at $(git -C "$backend" rev-parse HEAD), not main's $third"
 
 [ "$failures" = 0 ] || exit 1
 echo "dev-gateway: ok"
