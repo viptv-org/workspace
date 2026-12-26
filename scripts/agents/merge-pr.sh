@@ -13,6 +13,8 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/gate-run.sh"
 . "$here/lib/gate-ci.sh"
 . "$here/lib/pr-green.sh"
+gate_ci_scarce_names "$repo"
+export GATE_CI_SCARCE GATE_CI_SCARCE_JOB GATE_CI_SCARCE_RUN_JOB GATE_CI_SCARCE_STEP
 read -r head branch base < <(gh pr view "$pr" -R "viptv-org/$repo" --json headRefOid,headRefName,baseRefName --jq '"\(.headRefOid) \(.headRefName) \(.baseRefName)"')
 checks=$(pr_green "$repo" "$pr") || [ "${FORCE:-}" = 1 ] || { echo "NOT merged $repo#$pr: checks not green: $checks (FORCE=1 overrides)" >&2; exit 2; }
 method=merge; case $repo in backend|design) method=squash ;; esac
@@ -22,7 +24,7 @@ echo "merged $repo#$pr ($method)"
 repo_dir=$ORG_ROOT/$repo; [ "$repo" = workspace ] && repo_dir=$WS_ROOT
 cd "$repo_dir"
 if [ "$repo/$base" = app/edge ]; then
-    git_net fetch -q origin && GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run" gate_ci_end_older viptv-org/app edge "${merged#* }" "$repo_dir" "app checks" "iOS simulator" || true
+    git_net fetch -q origin && gate_ci_end_older viptv-org/app edge "${merged#* }" "$repo_dir" "app checks" "iOS simulator" || true
 fi
 git_net push -q origin --delete "$branch" 2>/dev/null || true
 wt=$(git worktree list --porcelain | awk -v b="refs/heads/$branch" '/^worktree /{w=$2} $0=="branch " b {print w}')

@@ -131,9 +131,13 @@ When a subagent reports:
    path. It refuses a PR whose checks are not green, merges with the repo's
    method, and removes the worktree and branches only after GitHub confirms
    the merge. If the check goes red, send the failure to the agent instead.
-   In `app` the iOS simulator is a check of its own next to `app checks`. When it
-   shows as cancelled because GitHub had no macOS runner, it is re-queued by itself;
-   one that a person cancelled needs `gh run rerun`.
+   In `app` the iOS simulator is a check of its own next to `app checks`. A run
+   that never got a Mac, was cancelled before it ran a step, or failed before its
+   build step, says nothing about the PR: the train waits for it, and the macOS
+   re-queue sweep reruns a run that never got a Mac as often as GitHub gives up on
+   it and a setup failure within its first two attempts. A verdict at or after
+   that step, a setup failure past its two attempts, or a run a person cancelled
+   on its Mac, is `failed` until somebody reruns it.
    A merge into `app`'s `edge` also ends the unfinished `app checks` and `iOS
    simulator` runs of older `edge` commits, except those of the commit a running
    app gate tests and of a commit whose iOS run already has a Mac (before the
@@ -164,19 +168,24 @@ sooner:
   gate waits for them or the commit's iOS run already has a Mac.
   `GATE_DRY_RUN=1` prints the SHA and the CI verdict;
 - `app`, iOS without a macOS runner: when every other check of the commit is
-  green and its iOS run never started, the gate logs `iOS still pending`, puts
-  out the dev builds (TV emulator, Android and desktop feeds, web) and goes on
-  waiting, re-queueing that run whenever GitHub gives up on it; the tag and `main`
-  move only once iOS passed too. While no Mac picks that run up, a newer `edge` commit
-  whose other checks are green takes over (`moved to <sha>`): its dev builds go out,
-  the gate waits for its iOS instead, and the merge trains it contains start no gate
-  of their own. `app checks` on `edge` shows red until iOS passed. iOS red
-  after the dev builds is a `RED` line naming where they stay: `main` keeps its place
-  and the next gate covers the fix. `exit 5` with `no verdict yet` means only the iOS
-  result was missing when the time was up (no runner, still running, or cancelled):
-  do what the line says. Any job that ran and failed is `RED`. No target gets
-  a commit twice or an older one over a newer one; `GATE_EARLY_DEV_BUILD=0` in the
-  gate's environment turns the early dev builds off;
+  green and its iOS run never started, was cancelled before it ran a step, or
+  failed before its build step, the gate logs `iOS still pending`, puts out the
+  dev builds (TV emulator, Android and desktop feeds, web), re-queues that run by
+  itself (a lost place in the queue every time GitHub gives up on it, a
+  cancellation or setup failure within its first two attempts) and goes on
+  waiting; the tag and `main` move only once iOS passed too. While the iOS run
+  says nothing about the commit, a newer `edge` commit whose other checks are
+  green takes over (`moved to <sha>`): its dev builds go out, the gate waits for
+  its iOS instead, and the merge trains it contains start no gate of their own.
+  `app checks` on `edge` shows red until iOS passed. iOS red after the dev builds
+  is a `RED` line naming where they stay: `main` keeps its place and the next gate
+  covers the fix. `exit 5` with `no verdict yet` means only the iOS result was
+  missing when the time was up (no runner, still running, cancelled, or a setup
+  failure past its two attempts, with the job's link); do what the line says. An
+  iOS failure at or after its build step, and any other job that ran and failed,
+  is `RED`. No target gets a commit twice or
+  an older one over a newer one; `GATE_EARLY_DEV_BUILD=0` in the gate's
+  environment turns the early dev builds off;
 - `app`: `scripts/agents/app-batch-gate.sh` builds the release APK in its own
   worktree detached at the tested commit, then the published APK and web app
   from that worktree; a gradle run that fails on a Kotlin incremental

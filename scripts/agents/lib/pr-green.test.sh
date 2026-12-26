@@ -8,6 +8,19 @@ failures=0
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 calls=$tmp/calls
+ci_jobs=$here/ci-jobs.json
+# job_fixture <check name> <bucket> <fixture[@attempt]>: the check's job, with its
+# name and the attempt it ran as (1 unless the fixture says otherwise).
+job_fixture() {
+    local name=$1 fixture=$3 attempt=1
+    case $fixture in
+        *@*) attempt=${fixture##*@}; fixture=${fixture%@*} ;;
+    esac
+    case $fixture in
+        \{*) jq -c --arg n "$name" --argjson a "$attempt" '. + {name: $n, run_attempt: $a}' <<< "$fixture" ;;
+        *) jq -c --arg n "$name" --arg k "$fixture" --argjson a "$attempt" '.[$k] + {name: $n, run_attempt: $a}' "$ci_jobs" ;;
+    esac
+}
 
 gh() {
     printf '%s\n' "$*" >> "$calls"
@@ -23,15 +36,30 @@ gh() {
         [ -z "$run_note" ] || echo "$run_note" >&2
         [ "$run_status" = 0 ] && echo "$run_list"
         return "$run_status" ;;
+    api\ repos/*/actions/jobs/*)
+        [ "$job_status" = 0 ] || return "$job_status"
+        id=${2##*/}
+        if [ -f "$tmp/job-$id" ]; then cat "$tmp/job-$id"; else printf '%s\n' "$job"; fi ;;
     *) echo "fake gh: unsupported call: $*" >&2; return 1 ;;
     esac
 }
 
-# says <what> <repo> <expected line> <name=bucket>...
+# says <what> <repo> <expected line> <name=bucket[=job fixture]>...
+# A failing check's job is the named fixture of ci-jobs.json, or JSON of its own,
+# with the check's name for the job's name, as GitHub reports a job as a check.
 says() {
     local what=$1 repo=$2 want=$3 got code expected=1; shift 3
+    rm -f "$tmp"/job-*
     if [ "${1:-}" != unlisted ]; then
-        answer=$(for c in "$@"; do jq -nc --arg c "$c" '$c | split("=") | {name: .[0], bucket: .[1]}'; done | jq -sc .)
+        answer=$(i=0; for c in "$@"; do
+            i=$((i + 1))
+            jq -nc --arg c "$c" --arg link "https://github.com/viptv-org/$repo/actions/runs/1/job/1$i" \
+                '$c | split("=") | {name: .[0], bucket: .[1], link: $link}'
+            case $c in
+                *=fail) job_fixture "${c%%=*}" fail sim-tests > "$tmp/job-1$i" ;;
+                *=fail=*) job_fixture "${c%%=*}" fail "${c#*=fail=}" > "$tmp/job-1$i" ;;
+            esac
+        done | jq -sc .)
     fi
     : > "$calls"
     got=$(pr_green "$repo" 1); code=$?
@@ -40,7 +68,7 @@ says() {
     [ "$got" = "$want" ] && [ "$code" = "$expected" ] || { echo "FAIL: $what: '$got' ($code), expected '$want' ($expected)" >&2; failures=$((failures + 1)); }
 }
 
-answer='' note='' status=0 head=head sha_status=0 run_list='[]' run_status=0 run_note=''
+answer='' note='' status=0 head=head sha_status=0 run_list='[]' run_status=0 run_note='' job='{}' job_status=0
 says "green" app green "app checks=pass" "iOS simulator app and tests=skipping"
 grep -q '^run list .*--commit head ' "$calls" || { echo "FAIL: did not read the head commit's workflow runs" >&2; failures=$((failures + 1)); }
 says "only the simulator jobs are listed" app "waiting: app checks has not reported" "end replaced simulator runs=pass" "iOS simulator app and tests=skipping"
@@ -53,6 +81,43 @@ status=1
 says "a job failed" app "failed: a=fail, app checks=fail" "a=fail" "app checks=fail" "b=pass"
 ! grep -q '^run list' "$calls" || { echo "FAIL: read workflow runs while the checks were not green" >&2; failures=$((failures + 1)); }
 says "a job was cancelled" app "waiting: iOS simulator app and tests=cancel" "iOS simulator app and tests=cancel" "app checks=pass"
+
+says "the simulator job ran no step" app "waiting: iOS simulator app and tests says nothing about the commit" \
+    "iOS simulator app and tests=fail=sim-none" "app checks=pass"
+says "the simulator job failed at its checkout" app "waiting: iOS simulator app and tests says nothing about the commit" \
+    "iOS simulator app and tests=fail=sim-setup" "app checks=pass"
+says "the simulator job whose tests failed" app "failed: iOS simulator app and tests=fail" \
+    "iOS simulator app and tests=fail=sim-tests" "app checks=pass"
+says "a setup failure on its second attempt" app "waiting: iOS simulator app and tests says nothing about the commit" \
+    "iOS simulator app and tests=fail=sim-setup@2" "app checks=pass"
+says "a setup failure on its third attempt" app "failed: iOS simulator app and tests=fail" \
+    "iOS simulator app and tests=fail=sim-setup@3" "app checks=pass"
+says "a job with no steps on its fifth attempt" app "waiting: iOS simulator app and tests says nothing about the commit" \
+    "iOS simulator app and tests=fail=sim-none@5" "app checks=pass"
+says "the simulator job whose tests hung" app "failed: iOS simulator app and tests=fail" \
+    "iOS simulator app and tests=fail=sim-timeout" "app checks=pass"
+says "the simulator job with its build step renamed" app "failed: iOS simulator app and tests=fail" \
+    'iOS simulator app and tests=fail={"name":"x","conclusion":"failure","steps":[{"name":"Check out","conclusion":"success"},{"name":"Build the app","conclusion":"failure"}]}' "app checks=pass"
+says "the simulator job that hung in its build step" app "failed: iOS simulator app and tests=fail" \
+    'iOS simulator app and tests=fail={"name":"x","conclusion":"timed_out","steps":[{"name":"Build iOS simulator app","conclusion":"cancelled"},{"name":"Run iOS simulator tests","conclusion":"skipped"}]}' "app checks=pass"
+says "another job with the simulator's steps" app "failed: Android host tests=fail" \
+    "Android host tests=fail=sim-setup" "app checks=pass"
+says "a failed Android host tests job" app "failed: Android host tests=fail" \
+    "Android host tests=fail=android-host" "app checks=pass"
+says "two jobs that failed" app "failed: a=fail, b=fail" \
+    "a=fail" "b=fail" "app checks=pass"
+job_status=1
+says "a job GitHub does not list" app "failed: iOS simulator app and tests=fail" \
+    "iOS simulator app and tests=fail=sim-setup" "app checks=pass"
+job_status=0
+
+says "the summary job beside a quiet simulator job" app \
+    "waiting: iOS simulator app and tests, wait for the iOS simulator run, app checks says nothing about the commit" \
+    "iOS simulator app and tests=fail=sim-setup" "wait for the iOS simulator run=fail=wait-ios" "app checks=fail=app-checks" \
+    "compile Wasm JS main=pass"
+says "the summary job alone" app "failed: app checks=fail" "app checks=fail=app-checks"
+says "the summary job next to a verdict" app "failed: Android host tests=fail, app checks=fail" \
+    "Android host tests=fail=android-host" "app checks=fail=app-checks"
 says "one job failed and another was cancelled" app "failed: a=fail, b=cancel" "a=fail" "b=cancel" "app checks=pass"
 status=0
 says "a matrix job that never expanded" app green 'build ${{ matrix.os }}=cancel' "app checks=pass"

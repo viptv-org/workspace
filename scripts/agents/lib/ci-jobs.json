@@ -1,0 +1,513 @@
+{
+  "sim-setup": {
+    "name": "iOS simulator app and tests",
+    "conclusion": "failure",
+    "steps": [
+      {
+        "conclusion": "success",
+        "name": "Set up job",
+        "number": 1
+      },
+      {
+        "number": 2,
+        "name": "Run actions/checkout@v7",
+        "conclusion": "failure"
+      },
+      {
+        "number": 3,
+        "name": "Install Java",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 4,
+        "name": "Run gradle/actions/setup-gradle@v4",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 5,
+        "name": "Run actions/setup-python@v7",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 6,
+        "name": "Compute the Kotlin/Native cache hash",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 7,
+        "name": "Restore Kotlin/Native and its compiled dependency caches",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 8,
+        "name": "Build iOS simulator app",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 9,
+        "name": "Check the built app's Info.plist",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 10,
+        "name": "Save Kotlin/Native and its compiled dependency caches",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 11,
+        "name": "Upload simulator app",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 12,
+        "name": "Run iOS simulator tests",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 13,
+        "name": "Upload iOS test results",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 14,
+        "name": "Check whether the iOS shell or its capture changed",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 15,
+        "name": "Launch simulator app and capture screenshots",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 16,
+        "name": "Capture the iPad screenshots",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 17,
+        "name": "Upload simulator screenshot",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 32,
+        "name": "Post Run actions/setup-python@v7",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 33,
+        "name": "Post Run gradle/actions/setup-gradle@v4",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 34,
+        "name": "Post Run actions/checkout@v7",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 35,
+        "name": "Complete job",
+        "conclusion": "skipped"
+      }
+    ]
+  },
+  "sim-tests": {
+    "name": "iOS simulator app and tests",
+    "conclusion": "failure",
+    "steps": [
+      {
+        "conclusion": "success",
+        "name": "Set up job",
+        "number": 1
+      },
+      {
+        "conclusion": "success",
+        "name": "Run actions/checkout@v7",
+        "number": 2
+      },
+      {
+        "conclusion": "success",
+        "name": "Install Java",
+        "number": 3
+      },
+      {
+        "conclusion": "success",
+        "name": "Run gradle/actions/setup-gradle@v4",
+        "number": 4
+      },
+      {
+        "conclusion": "success",
+        "name": "Run actions/setup-python@v7",
+        "number": 5
+      },
+      {
+        "conclusion": "success",
+        "name": "Compute the Kotlin/Native cache hash",
+        "number": 6
+      },
+      {
+        "conclusion": "success",
+        "name": "Restore Kotlin/Native and its compiled dependency caches",
+        "number": 7
+      },
+      {
+        "conclusion": "success",
+        "name": "Build iOS simulator app",
+        "number": 8
+      },
+      {
+        "conclusion": "success",
+        "name": "Check the built app's Info.plist",
+        "number": 9
+      },
+      {
+        "conclusion": "skipped",
+        "name": "Save Kotlin/Native and its compiled dependency caches",
+        "number": 10
+      },
+      {
+        "conclusion": "success",
+        "name": "Upload simulator app",
+        "number": 11
+      },
+      {
+        "number": 12,
+        "name": "Run iOS simulator tests",
+        "conclusion": "failure"
+      },
+      {
+        "number": 13,
+        "name": "Upload iOS test results",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 14,
+        "name": "Check whether the iOS shell or its capture changed",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 15,
+        "name": "Launch simulator app and capture screenshots",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 16,
+        "name": "Capture the iPad screenshots",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 17,
+        "name": "Upload simulator screenshot",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 32,
+        "name": "Post Run actions/setup-python@v7",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 33,
+        "name": "Post Run gradle/actions/setup-gradle@v4",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 34,
+        "name": "Post Run actions/checkout@v7",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 35,
+        "name": "Complete job",
+        "conclusion": "skipped"
+      }
+    ]
+  },
+  "sim-timeout": {
+    "name": "iOS simulator app and tests",
+    "conclusion": "timed_out",
+    "steps": [
+      {
+        "conclusion": "success",
+        "name": "Set up job",
+        "number": 1
+      },
+      {
+        "conclusion": "success",
+        "name": "Run actions/checkout@v7",
+        "number": 2
+      },
+      {
+        "conclusion": "success",
+        "name": "Install Java",
+        "number": 3
+      },
+      {
+        "conclusion": "success",
+        "name": "Run gradle/actions/setup-gradle@v4",
+        "number": 4
+      },
+      {
+        "conclusion": "success",
+        "name": "Run actions/setup-python@v7",
+        "number": 5
+      },
+      {
+        "conclusion": "success",
+        "name": "Compute the Kotlin/Native cache hash",
+        "number": 6
+      },
+      {
+        "conclusion": "success",
+        "name": "Restore Kotlin/Native and its compiled dependency caches",
+        "number": 7
+      },
+      {
+        "conclusion": "success",
+        "name": "Build iOS simulator app",
+        "number": 8
+      },
+      {
+        "conclusion": "success",
+        "name": "Check the built app's Info.plist",
+        "number": 9
+      },
+      {
+        "conclusion": "skipped",
+        "name": "Save Kotlin/Native and its compiled dependency caches",
+        "number": 10
+      },
+      {
+        "conclusion": "success",
+        "name": "Upload simulator app",
+        "number": 11
+      },
+      {
+        "number": 12,
+        "name": "Run iOS simulator tests",
+        "conclusion": "cancelled"
+      },
+      {
+        "number": 13,
+        "name": "Upload iOS test results",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 14,
+        "name": "Check whether the iOS shell or its capture changed",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 15,
+        "name": "Launch simulator app and capture screenshots",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 16,
+        "name": "Capture the iPad screenshots",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 17,
+        "name": "Upload simulator screenshot",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 32,
+        "name": "Post Run actions/setup-python@v7",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 33,
+        "name": "Post Run gradle/actions/setup-gradle@v4",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 34,
+        "name": "Post Run actions/checkout@v7",
+        "conclusion": "skipped"
+      },
+      {
+        "number": 35,
+        "name": "Complete job",
+        "conclusion": "skipped"
+      }
+    ]
+  },
+  "sim-none": {
+    "conclusion": "cancelled",
+    "name": "iOS simulator app and tests",
+    "steps": []
+  },
+  "android-host": {
+    "conclusion": "failure",
+    "name": "Android host tests",
+    "steps": [
+      {
+        "conclusion": "success",
+        "name": "Set up job",
+        "number": 1
+      },
+      {
+        "conclusion": "success",
+        "name": "Run actions/checkout@v7",
+        "number": 2
+      },
+      {
+        "conclusion": "success",
+        "name": "Run actions/setup-java@v6",
+        "number": 3
+      },
+      {
+        "conclusion": "success",
+        "name": "Run gradle/actions/setup-gradle@v4",
+        "number": 4
+      },
+      {
+        "conclusion": "success",
+        "name": "Run android-actions/setup-android@v4",
+        "number": 5
+      },
+      {
+        "conclusion": "success",
+        "name": "Set up Python for the licence generator",
+        "number": 6
+      },
+      {
+        "conclusion": "success",
+        "name": "Run actions/setup-go@v7",
+        "number": 7
+      },
+      {
+        "conclusion": "success",
+        "name": "Install pinned Rust for licence resolution",
+        "number": 8
+      },
+      {
+        "conclusion": "success",
+        "name": "Check out the pinned torrent worker source",
+        "number": 9
+      },
+      {
+        "conclusion": "success",
+        "name": "Restore, fetch and save the Robolectric Android runtimes",
+        "number": 10
+      },
+      {
+        "conclusion": "failure",
+        "name": "Run the Android host tests",
+        "number": 11
+      },
+      {
+        "conclusion": "failure",
+        "name": "Report the host test count and duration",
+        "number": 12
+      },
+      {
+        "conclusion": "success",
+        "name": "Upload host test results",
+        "number": 13
+      },
+      {
+        "conclusion": "skipped",
+        "name": "Post Run actions/setup-go@v7",
+        "number": 22
+      },
+      {
+        "conclusion": "skipped",
+        "name": "Post Set up Python for the licence generator",
+        "number": 23
+      },
+      {
+        "conclusion": "success",
+        "name": "Post Run gradle/actions/setup-gradle@v4",
+        "number": 24
+      },
+      {
+        "conclusion": "success",
+        "name": "Post Run actions/setup-java@v6",
+        "number": 25
+      },
+      {
+        "conclusion": "success",
+        "name": "Post Run actions/checkout@v7",
+        "number": 26
+      },
+      {
+        "conclusion": "success",
+        "name": "Complete job",
+        "number": 27
+      }
+    ]
+  },
+  "wait-ios": {
+    "conclusion": "failure",
+    "name": "wait for the iOS simulator run",
+    "steps": [
+      {
+        "conclusion": "success",
+        "name": "Set up job",
+        "number": 1
+      },
+      {
+        "conclusion": "success",
+        "name": "Run actions/checkout@v7",
+        "number": 2
+      },
+      {
+        "conclusion": "skipped",
+        "name": "Check what the pull request changes",
+        "number": 3
+      },
+      {
+        "conclusion": "skipped",
+        "name": "Start the simulator workflow for a manual run",
+        "number": 4
+      },
+      {
+        "conclusion": "failure",
+        "name": "Check for the simulator job or its result",
+        "number": 5
+      },
+      {
+        "conclusion": "success",
+        "name": "Post Run actions/checkout@v7",
+        "number": 10
+      },
+      {
+        "conclusion": "success",
+        "name": "Complete job",
+        "number": 11
+      }
+    ]
+  },
+  "app-checks": {
+    "conclusion": "failure",
+    "name": "app checks",
+    "steps": [
+      {
+        "conclusion": "success",
+        "name": "Set up job",
+        "number": 1
+      },
+      {
+        "conclusion": "success",
+        "name": "Run actions/checkout@v7",
+        "number": 2
+      },
+      {
+        "conclusion": "failure",
+        "name": "Gate on every parallel job",
+        "number": 3
+      },
+      {
+        "conclusion": "success",
+        "name": "Post Run actions/checkout@v7",
+        "number": 6
+      },
+      {
+        "conclusion": "success",
+        "name": "Complete job",
+        "number": 7
+      }
+    ]
+  }
+}

@@ -249,7 +249,8 @@ echo "a run that lacks a runner is told apart:"
 (
     . "$here/fake-github.sh"
     . "$here/gate-ci.sh"
-    export GATE_CI_WAIT=0 GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run"
+    export GATE_CI_WAIT=0
+    gate_ci_scarce_names app
     n=0 bad=0
     # expect <app checks> <ios> <run state> <verdict> <verdict once the commit was seen> [<re-queued run>]
     # Rows run eight at a time, each against its own fake GitHub.
@@ -262,7 +263,7 @@ echo "a run that lacks a runner is told apart:"
         local state first seen reruns
         fake_github "$tmp/github-$1"; shift
         fake_checks "$old" 40 "$1" "$2"
-        state=$(gate_ci_run_state owner/app "iOS simulator" "$old"); state=${state% *}
+        state=$(gate_ci_run_state owner/app "iOS simulator" "$old"); state=${state%% *}
         GATE_DRY_RUN=1 gate_ci owner/app "app checks" "$old" "$tmp/clone"; first=$GATE_CI
         [ ! -e "$FAKE_GITHUB/reruns" ] || echo "FAIL: $1 + $2: a dry run re-queued a run"
         GATE_CI_SEEN=$old gate_ci owner/app "app checks" "$old" "$tmp/clone" > /dev/null; seen=$GATE_CI
@@ -278,9 +279,15 @@ echo "a run that lacks a runner is told apart:"
     expect ios-left  red          failed    pending   pending
     expect ios-left  red-requeued rerunning pending   pending
     expect ios-left  evicted      lost      waiting   pending 41
-    expect ios-left  withdrawn    evicted   pending   pending
+    expect ios-left  withdrawn    unstarted waiting   pending 41
+    expect ios-left  withdrawn-again unstarted pending pending
     expect ios-left  stopped      cancelled pending   pending
     expect ios-left  overran      failed    pending   pending
+    expect ios-left  setup        setup     waiting   pending 41
+    expect ios-left  setup-twice  setup     waiting   pending 41
+    expect ios-left  setup-again  setup     pending   pending
+    expect ios-left  lost-again   lost      waiting   pending 41
+    expect ios-left  timeout      failed    pending   pending
     expect ios-left  green        success   pending   pending
     expect ios-left  none         none      pending   pending
     expect job-left  queued       waiting   pending   pending
@@ -291,7 +298,8 @@ echo "a run that lacks a runner is told apart:"
     expect no-ios    queued       waiting   waiting   starved
     expect no-ios    behind       waiting   waiting   starved
     expect no-ios    evicted      lost      waiting   starved 41
-    expect no-ios    withdrawn    evicted   starved   starved
+    expect no-ios    withdrawn    unstarted waiting   starved 41
+    expect no-ios    withdrawn-again unstarted starved starved
     expect no-ios    running      running   starved   starved
     expect no-ios    stopped      cancelled starved   starved
     expect no-ios    green        success   success   success
@@ -299,6 +307,11 @@ echo "a run that lacks a runner is told apart:"
     expect no-ios    red          failed    failure   failure
     expect no-ios    red-requeued rerunning failure   failure
     expect no-ios    overran      failed    failure   failure
+    expect no-ios    setup        setup     waiting   starved 41
+    expect no-ios    setup-twice  setup     waiting   starved 41
+    expect no-ios    setup-again  setup     starved   starved
+    expect no-ios    lost-again   lost      waiting   starved 41
+    expect no-ios    timeout      failed    failure   failure
     expect no-ios-red queued      waiting   failure   failure
     expect no-ios-red running     running   failure   failure
     expect no-ios-red lost        lost      failure   failure
@@ -379,7 +392,10 @@ echo "a run that lacks a runner is told apart:"
 echo "a newer commit takes over from one that waits for a runner:"
 (
     . "$here/fake-github.sh"
-    export GATE_CI_POLL=0 GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run"
+    . "$here/gate-ci.sh"
+    export GATE_CI_POLL=0
+    gate_ci_scarce_names app
+    export GATE_CI_SCARCE GATE_CI_SCARCE_JOB GATE_CI_SCARCE_RUN_JOB GATE_CI_SCARCE_STEP
     bad=0
     # held <what> <c1> <c2> <c3> <verdict> <commit> <ended runs> <re-queued runs>
     # c1, whose dev builds are out, is held and edge is at c3. A commit is written as
@@ -415,9 +431,13 @@ echo "a newer commit takes over from one that waits for a runner:"
     for red in job-red+queued no-ios-red+queued red+green no-ios+red cancelled+withdrawn; do
         held "it is $red"                    no-ios+queued  $gone "$red"          starved c1 "" ""
     done
-    for ios in withdrawn stopped none; do
+    for ios in stopped none; do
         held "its iOS run is $ios"           no-ios+queued  $gone "no-ios+$ios"   starved c1 "" ""
     done
+    held "its iOS run was withdrawn"         no-ios+queued  $gone no-ios+withdrawn waiting c3 11 31
+    held "its iOS run failed at setup"       no-ios+queued  $gone no-ios+setup     waiting c3 11 31
+    held "its iOS run failed at setup twice" no-ios+queued  $gone no-ios+setup-again starved c1 "" ""
+    held "its iOS run is lost a third time"  no-ios+queued  $gone no-ios+lost-again waiting c3 11 31
     held "the newest still runs, the one before is ready" no-ios+queued no-ios+queued job-left+behind waiting c2 11 ""
     held "a runner beats a newer commit without one" no-ios+queued no-ios+running no-ios+behind waiting c2 11 ""
     held "a passed iOS run beats one that runs" no-ios+queued green+green no-ios+running success c2 11 ""
@@ -508,6 +528,31 @@ echo "a newer commit takes over from one that waits for a runner:"
     done
     exit $bad
 ) || fail "taking over"
+
+echo "which job failures say nothing about the commit:"
+(
+    . "$here/gate-ci.sh"
+    . "$here/fake-github.sh"
+    bad=0
+    # quiet <fixture> <quiet|red> [<without the scarce job's name>]
+    quiet() {
+        local fixture=$1 want=$2 how=${3:-} got=red
+        [ "$how" = without ] && { unset GATE_CI_SCARCE_RUN_JOB GATE_CI_SCARCE_STEP; } || gate_ci_scarce_names app
+        gate_ci_no_verdict "$(jq -c --arg k "$fixture" '.[$k]' "$ci_jobs")" && got=quiet
+        echo "  $fixture${how:+ $how}: $got"
+        [ "$got" = "$want" ] || { echo "FAIL: $fixture${how:+ $how}: $got, expected $want" >&2; bad=1; }
+    }
+    quiet sim-setup quiet
+    quiet sim-tests red
+    quiet sim-timeout red
+    quiet sim-none quiet
+    quiet android-host red
+    quiet wait-ios red
+    quiet app-checks red
+    quiet sim-setup red without
+    quiet sim-none quiet without
+    exit $bad
+) || fail "job verdicts"
 
 echo "every gate asks CI first:"
 for gate in "$here"/../*-batch-gate.sh; do
