@@ -15,10 +15,12 @@
 # When every other check of the commit is green and its iOS simulator run never
 # got a macOS runner, was cancelled before it ran a step, or failed before its
 # "Build iOS simulator app" step, that run says nothing about the commit: the gate
-# re-queues it (twice at most, lib/gate-ci.sh), the APK build and those dev builds
-# go first, and the gate keeps waiting for iOS within the same GATE_CI_WAIT. After
-# the re-queues it ends as no verdict and names the job. A failure at or after the
-# build step is RED at once. The good/ tag and main still need app checks green on
+# re-queues it (lib/gate-ci.sh: a lost place in the queue every time GitHub gives
+# it up, a cancellation or setup failure within its first two attempts), the APK
+# build and those dev builds go first, and the gate keeps waiting for iOS within
+# the same GATE_CI_WAIT. Once a setup failure is past its two attempts it ends as
+# no verdict and names the job. A failure at or after the build step is RED at
+# once. The good/ tag and main still need app checks green on
 # that commit: iOS red after the dev builds went out is RED, names where they
 # stay, and the next gate covers the fix; a commit whose dev builds went out this
 # way never falls back to the local suite. An iOS run that started and then failed

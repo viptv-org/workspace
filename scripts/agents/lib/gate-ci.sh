@@ -36,8 +36,11 @@
 # A scarce run that lost its place in the queue, was cancelled before it ran a
 # step, or has its own job failed without reaching the build step named by
 # GATE_CI_SCARCE_STEP, says nothing about the commit: it is re-queued on the
-# gate's own initiative while the run is within its first two attempts, except in
-# a dry run (GATE_DRY_RUN), and then reported as no verdict with the job's link.
+# gate's own initiative, except in a dry run (GATE_DRY_RUN), and then reported as
+# no verdict with the job's link. A run that lost its place in the queue is
+# re-queued as often as GitHub gives up on it: Macs are scarce and another place
+# in line costs nothing. One cancelled before a step or failed at setup is
+# re-queued only within its first two attempts.
 # GATE_CI_SCARCE_STATE, GATE_CI_SCARCE_RUN, GATE_CI_SCARCE_ATTEMPT,
 # GATE_CI_SCARCE_LINK and GATE_CI_SCARCE_LEFT then hold what gate_ci_scarce_left
 # found, for the gate's message. A failure at or after that step is RED at once.
@@ -202,19 +205,20 @@ gate_ci_requeue() {
 }
 
 gate_ci_weigh_scarce() {
-    local seen=
+    local seen= requeue=
     GATE_CI_SCARCE_STATE= GATE_CI_SCARCE_RUN= GATE_CI_SCARCE_ATTEMPT= GATE_CI_SCARCE_LINK= GATE_CI_SCARCE_LEFT=
     [ -n "${GATE_CI_SCARCE:-}" ] && [ -n "${GATE_CI_SCARCE_JOB:-}" ] || return 0
     case ${GATE_CI_SEEN:-} in "$3"|all) seen=1 ;; esac
     read -r GATE_CI_SCARCE_STATE GATE_CI_SCARCE_RUN GATE_CI_SCARCE_ATTEMPT GATE_CI_SCARCE_LINK <<< "$(gate_ci_scarce_left "$1" "$2" "$3" "${GATE_CI_URL##*/}")"
     case $GATE_CI_SCARCE_STATE in
-        lost|unstarted|setup)
-            if [ "${GATE_CI_SCARCE_ATTEMPT:-1}" -le 2 ]; then
-                gate_ci_requeue "$1" "$GATE_CI_SCARCE_RUN" "$GATE_CI_SCARCE_STATE"
-                GATE_CI_SCARCE_LEFT=$GATE_CI_SCARCE_STATE
-                GATE_CI_SCARCE_STATE=waiting
-            fi ;;
+        lost) requeue=1 ;;
+        unstarted|setup) if [ "${GATE_CI_SCARCE_ATTEMPT:-1}" -le 2 ]; then requeue=1; fi ;;
     esac
+    if [ -n "${requeue:-}" ]; then
+        gate_ci_requeue "$1" "$GATE_CI_SCARCE_RUN" "$GATE_CI_SCARCE_STATE"
+        GATE_CI_SCARCE_LEFT=$GATE_CI_SCARCE_STATE
+        GATE_CI_SCARCE_STATE=waiting
+    fi
     case $GATE_CI:$GATE_CI_SCARCE_STATE in
         *:waiting)
             if [ -z "$seen" ]; then GATE_CI=waiting

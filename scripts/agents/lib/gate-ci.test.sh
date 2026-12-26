@@ -286,7 +286,7 @@ echo "a run that lacks a runner is told apart:"
     expect ios-left  setup        setup     waiting   pending 41
     expect ios-left  setup-twice  setup     waiting   pending 41
     expect ios-left  setup-again  setup     pending   pending
-    expect ios-left  lost-again   lost      pending   pending
+    expect ios-left  lost-again   lost      waiting   pending 41
     expect ios-left  timeout      failed    pending   pending
     expect ios-left  green        success   pending   pending
     expect ios-left  none         none      pending   pending
@@ -310,7 +310,7 @@ echo "a run that lacks a runner is told apart:"
     expect no-ios    setup        setup     waiting   starved 41
     expect no-ios    setup-twice  setup     waiting   starved 41
     expect no-ios    setup-again  setup     starved   starved
-    expect no-ios    lost-again   lost      starved   starved
+    expect no-ios    lost-again   lost      waiting   starved 41
     expect no-ios    timeout      failed    failure   failure
     expect no-ios-red queued      waiting   failure   failure
     expect no-ios-red running     running   failure   failure
@@ -437,7 +437,7 @@ echo "a newer commit takes over from one that waits for a runner:"
     held "its iOS run was withdrawn"         no-ios+queued  $gone no-ios+withdrawn waiting c3 11 31
     held "its iOS run failed at setup"       no-ios+queued  $gone no-ios+setup     waiting c3 11 31
     held "its iOS run failed at setup twice" no-ios+queued  $gone no-ios+setup-again starved c1 "" ""
-    held "its iOS run is still lost twice"   no-ios+queued  $gone no-ios+lost-again starved c1 "" ""
+    held "its iOS run is lost a third time"  no-ios+queued  $gone no-ios+lost-again waiting c3 11 31
     held "the newest still runs, the one before is ready" no-ios+queued no-ios+queued job-left+behind waiting c2 11 ""
     held "a runner beats a newer commit without one" no-ios+queued no-ios+running no-ios+behind waiting c2 11 ""
     held "a passed iOS run beats one that runs" no-ios+queued green+green no-ios+running success c2 11 ""

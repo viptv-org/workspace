@@ -282,7 +282,14 @@ SCENES
     says 're-queued iOS simulator run 11, it failed before its build step'
     grep -qE '^(RED)' "$tmp/out" && fail "a job that failed at its checkout was called RED"
 
-    for ios in setup-again lost-again withdrawn-again; do
+    scene "iOS lost its place in the queue a third time: re-queued again"
+    fake_checks "$c1" 10 no-ios lost-again
+    at 4 fake_checks "$c1" 10 no-ios requeued
+    at 7 fake_checks "$c1" 10 no-ios green
+    GATE_CI_WAIT=30 gate; exits 0; main_at "$c1"; tagged 1; went_out "$c1" "$c0" $all
+    says 're-queued iOS simulator run 11, it never got a runner'
+
+    for ios in setup-again withdrawn-again; do
         scene "iOS $ios after two re-queues: no verdict with the job's link"
         fake_checks "$c1" 10 no-ios "$ios"
         GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; tagged 0; went_out "$c1" "$c0"

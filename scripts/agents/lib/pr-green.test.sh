@@ -9,12 +9,16 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 calls=$tmp/calls
 ci_jobs=$here/ci-jobs.json
-# job_fixture <check name> <bucket> <fixture>: the check's job, with its name.
+# job_fixture <check name> <bucket> <fixture[@attempt]>: the check's job, with its
+# name and the attempt it ran as (1 unless the fixture says otherwise).
 job_fixture() {
-    local name=$1 fixture=$3
+    local name=$1 fixture=$3 attempt=1
     case $fixture in
-        \{*) jq -c --arg n "$name" '. + {name: $n}' <<< "$fixture" ;;
-        *) jq -c --arg n "$name" --arg k "$fixture" '.[$k] + {name: $n}' "$ci_jobs" ;;
+        *@*) attempt=${fixture##*@}; fixture=${fixture%@*} ;;
+    esac
+    case $fixture in
+        \{*) jq -c --arg n "$name" --argjson a "$attempt" '. + {name: $n, run_attempt: $a}' <<< "$fixture" ;;
+        *) jq -c --arg n "$name" --arg k "$fixture" --argjson a "$attempt" '.[$k] + {name: $n, run_attempt: $a}' "$ci_jobs" ;;
     esac
 }
 
@@ -84,6 +88,12 @@ says "the simulator job failed at its checkout" app "waiting: iOS simulator app 
     "iOS simulator app and tests=fail=sim-setup" "app checks=pass"
 says "the simulator job whose tests failed" app "failed: iOS simulator app and tests=fail" \
     "iOS simulator app and tests=fail=sim-tests" "app checks=pass"
+says "a setup failure on its second attempt" app "waiting: iOS simulator app and tests says nothing about the commit" \
+    "iOS simulator app and tests=fail=sim-setup@2" "app checks=pass"
+says "a setup failure on its third attempt" app "failed: iOS simulator app and tests=fail" \
+    "iOS simulator app and tests=fail=sim-setup@3" "app checks=pass"
+says "a job with no steps on its fifth attempt" app "waiting: iOS simulator app and tests says nothing about the commit" \
+    "iOS simulator app and tests=fail=sim-none@5" "app checks=pass"
 says "the simulator job whose tests hung" app "failed: iOS simulator app and tests=fail" \
     "iOS simulator app and tests=fail=sim-timeout" "app checks=pass"
 says "the simulator job with its build step renamed" app "failed: iOS simulator app and tests=fail" \
