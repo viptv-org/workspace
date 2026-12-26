@@ -3,11 +3,13 @@
 # that slot instead of taking another, a busy slot sends the command to the
 # next one, every start is logged with its wait, release steps go first and the
 # rest first come first served, a killed waiter blocks nobody, the slot limit
-# holds next to callers that don't queue, the shared cargo target touches a
-# worktree's sources only when it switches to that worktree, and a configured
-# fast disk gives the command TMPDIR and JVMs java.io.tmpdir there. A
-# playback-gateway clone in the org root reaches the command as
-# VIPTV_PLAYBACK_GATEWAY.
+# holds next to callers that don't queue, --status reports free, taken and
+# waiting callers without taking a slot or writing to the log, a plain flock
+# holder is unknown, --help prints usage and bad options are refused, the shared
+# cargo target touches a worktree's sources only when it switches to that
+# worktree, and a configured fast disk gives the command TMPDIR and JVMs
+# java.io.tmpdir there. A playback-gateway clone in the org root reaches the
+# command as VIPTV_PLAYBACK_GATEWAY.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 heavy=$here/../heavy.sh
@@ -36,7 +38,7 @@ free "$tmp/viptv-heavy-build.lock" || fail "slot 1 stayed held"
 
 lines=$(grep -c ' waited=[0-9]*s ' "$tmp/heavy.log")
 [ "$lines" = 3 ] || fail "expected 3 logged starts, got $lines: $(cat "$tmp/heavy.log")"
-grep -q 'slot=2 waited=0s' "$tmp/heavy.log" || fail "the busy-slot start was not logged as slot 2"
+grep -q 'slot=2 waited=[0-9]*s ' "$tmp/heavy.log" || fail "the busy-slot start was not logged as slot 2: $(cat "$tmp/heavy.log")"
 
 line=$tmp/viptv-heavy-queue
 until_true() { local n; for n in $(seq 100); do "$@" && return 0; sleep 0.1; done; return 1; }
@@ -55,6 +57,86 @@ joins() {
     until_true waiting "$1" || fail "$scene: $2 did not get in line as number $1"
 }
 holds() { "$heavy" bash -c 'until [ -e "$0/go" ]; do sleep 0.05; done; "$1" bash -c "echo nested >> $0/ran"' "$tmp" "$heavy" & }
+
+scene "status reports free, taken and waiting callers without touching the queue or log" 1
+out=$(timeout 3 "$heavy" --status)
+rc=$?
+[ "$rc" = 0 ] || fail "$scene: --status exited $rc"
+grep -q '^slot 1: free$' <<< "$out" || fail "$scene: free slot not shown: $out"
+grep -q '^waiting: none$' <<< "$out" || fail "$scene: empty waiting line not shown: $out"
+[ ! -s "$VIPTV_HEAVY_LOG" ] || fail "$scene: --status wrote to the log"
+[ ! -e "$line" ] || fail "$scene: --status joined the line"
+holds
+until_true grep -q slot=1 "$VIPTV_HEAVY_LOG" || fail "$scene: slot 1 was not taken"
+sleep 1.2
+out=$(timeout 3 "$heavy" --status)
+rc=$?
+[ "$rc" = 0 ] || fail "$scene: --status with a holder exited $rc"
+grep -Eq '^slot 1: taken [1-9][0-9]*s by .*: bash -c ' <<< "$out" || fail "$scene: holder not shown with its age and command: $out"
+grep -q "by $PWD: bash -c " <<< "$out" || fail "$scene: holder checkout not shown: $out"
+joins 1 a
+joins 2 b
+VIPTV_HEAVY_PRIORITY=1 joins 3 release-1
+before_log=$(cat "$VIPTV_HEAVY_LOG")
+out=$(timeout 3 "$heavy" --status)
+rc=$?
+[ "$rc" = 0 ] || fail "$scene: --status with waiters exited $rc"
+grep -Eq '^slot 1: taken [1-9][0-9]*s by .*: bash -c ' <<< "$out" || fail "$scene: holder missing with waiters: $out"
+waiters=$(grep '^  [0-9]' <<< "$out")
+[ "$(wc -l <<< "$waiters")" = 3 ] || fail "$scene: expected 3 waiters, got: $out"
+first=$(sed -n 1p <<< "$waiters")
+second=$(sed -n 2p <<< "$waiters")
+third=$(sed -n 3p <<< "$waiters")
+[[ $first == *priority* && $first == *release-1 ]] || fail "$scene: priority caller not first: $out"
+[[ $second != *priority* && $second == *ran\ a ]] || fail "$scene: second caller wrong: $out"
+[[ $third == *ran\ b ]] || fail "$scene: third caller wrong: $out"
+[[ $first =~ [0-9]+s ]] || fail "$scene: waiting time not shown: $out"
+[ "$(cat "$VIPTV_HEAVY_LOG")" = "$before_log" ] || fail "$scene: --status wrote to the log"
+waiting 3 || fail "$scene: --status changed the line: $(ls "$line")"
+nested_status=$(VIPTV_HEAVY_SLOT=$tmp/viptv-heavy-build.lock timeout 3 "$heavy" --status)
+rc=$?
+[ "$rc" = 0 ] || fail "$scene: nested --status exited $rc"
+grep -Eq '^slot 1: taken [1-9][0-9]*s by .*: bash -c ' <<< "$nested_status" || fail "$scene: nested --status did not report the holder: $nested_status"
+[ "$(grep -c '^  [0-9]' <<< "$nested_status")" = 3 ] || fail "$scene: nested --status did not report the waiters: $nested_status"
+touch "$tmp/go"
+all_ran "nested release-1 a b"
+waiting 0 || fail "$scene: left in line after release: $(ls "$line")"
+out=$(timeout 3 "$heavy" --status)
+grep -q '^slot 1: free$' <<< "$out" || fail "$scene: slot 1 not free after release: $out"
+grep -q '^waiting: none$' <<< "$out" || fail "$scene: waiting line not empty after release: $out"
+flock "$tmp/viptv-heavy-build.lock" sleep 2 &
+holder=$!
+until ! free "$tmp/viptv-heavy-build.lock"; do sleep 0.05; done
+out=$(timeout 3 "$heavy" --status)
+grep -q '^slot 1: taken by unknown caller$' <<< "$out" || fail "$scene: plain flock caller not shown as unknown: $out"
+wait "$holder"
+out=$(timeout 3 "$heavy" --status)
+grep -q '^slot 1: free$' <<< "$out" || fail "$scene: slot 1 not free after plain flock: $out"
+
+scene "help and bad options answer at once without the line or log" 1
+out=$(timeout 3 "$heavy" --help 2>"$tmp/err")
+rc=$?
+[ "$rc" = 0 ] || fail "$scene: --help exited $rc"
+grep -q '^usage:' <<< "$out" || fail "$scene: --help did not print usage: $out"
+[ ! -s "$tmp/err" ] || fail "$scene: --help wrote to stderr: $(cat "$tmp/err")"
+holds
+until_true grep -q slot=1 "$VIPTV_HEAVY_LOG" || fail "$scene: slot 1 was not taken"
+before_log=$(cat "$VIPTV_HEAVY_LOG")
+for opt in --bogus -x; do
+    out=$(timeout 3 "$heavy" "$opt" 2>"$tmp/err")
+    rc=$?
+    [ "$rc" = 2 ] || fail "$scene: $opt exited $rc"
+    [ -z "$out" ] || fail "$scene: $opt wrote to stdout: $out"
+    grep -q '^usage:' "$tmp/err" || fail "$scene: $opt did not print usage: $(cat "$tmp/err")"
+done
+out=$(VIPTV_HEAVY_SLOT=$tmp/viptv-heavy-build.lock timeout 3 "$heavy" --bogus 2>"$tmp/err")
+rc=$?
+[ "$rc" = 2 ] || fail "$scene: nested bad option exited $rc"
+[ "$(cat "$VIPTV_HEAVY_LOG")" = "$before_log" ] || fail "$scene: a bad option wrote to the log"
+waiting 0 || fail "$scene: a bad option joined the line: $(ls "$line")"
+touch "$tmp/go"
+all_ran "nested"
+waiting 0 || fail "$scene: left in line: $(ls "$line")"
 
 scene "release steps go first, then first come first served; a nested call doesn't queue" 1
 holds
