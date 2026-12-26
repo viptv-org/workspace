@@ -11,11 +11,13 @@
 #   k8s-dev.sh deploy-backend <binary> <revision>
 #   k8s-dev.sh deploy-gateway <checkout> <revision>
 #                                          build an image, import and pin it in k3s,
-#                                          roll out, undo the record on a failed rollout
+#                                          wait out a disk write stall, roll out, undo
+#                                          the record on a failed rollout
 #   k8s-dev.sh ensure-images               re-import or rebuild deployed images missing
 #                                          from k3s and log one line when a Deployment
-#                                          has no ready pod or disk is near eviction;
-#                                          silent when all is well
+#                                          has no ready pod, disk is near eviction or
+#                                          disk writes are stalled; silent when all is
+#                                          well
 #   k8s-dev.sh gateway-image               deployed gateway image ID, from the builder's store
 #   k8s-dev.sh ready [backend|gateway]     Deployment has a ready pod
 #   k8s-dev.sh restart [backend|gateway|all]
@@ -34,7 +36,9 @@
 # tests: K8S_DEV_KUBECTL, K8S_DEV_SUDO, K8S_DEV_DOCKER, K8S_DEV_BUILDER,
 # K8S_DEV_CTR, K8S_DEV_IMPORT, K8S_DEV_CLOUDFLARED, K8S_DEV_SYSTEMCTL,
 # K8S_DEV_NOW (epoch seconds), K8S_DEV_DISK_TOTAL_BYTES and
-# K8S_DEV_DISK_FREE_BYTES (root filesystem readings of the backend node).
+# K8S_DEV_DISK_FREE_BYTES (root filesystem readings of the backend node),
+# K8S_DEV_VMSTAT (/proc/vmstat), K8S_DEV_DIRTY_WAIT and K8S_DEV_DIRTY_POLL
+# (seconds).
 set -euo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
@@ -58,6 +62,7 @@ die() { echo "k8s-dev: $*" >&2; exit "${2:-1}"; }
 . "$config"
 : "${KMP_STATE:?}" "${KMP_HOSTNAME:?}" "${KMP_GATEWAY_HOSTNAME:?}"
 records=$KMP_STATE/k8s
+vmstat=${K8S_DEV_VMSTAT:-/proc/vmstat}
 k() { "${kubectl[@]}" -n "$ns" "$@"; }
 
 # Values are sourced the way kmp.sh and compose read them, then written unquoted for kubectl.
@@ -157,11 +162,55 @@ prune_images() {
     mv "$history.keep" "$history"
 }
 
+dirty_stall() {
+    python3 -I - "$vmstat" <<'PY'
+import sys
+values = {}
+try:
+    with open(sys.argv[1]) as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) == 2 and parts[0] in ("nr_dirty", "nr_writeback", "nr_dirty_background_threshold", "nr_dirty_threshold"):
+                values[parts[0]] = int(parts[1])
+    dirty = values["nr_dirty"]
+    writeback = values["nr_writeback"]
+    background = values["nr_dirty_background_threshold"]
+    threshold = values["nr_dirty_threshold"]
+except Exception:
+    sys.exit(1)
+if threshold <= background or threshold <= 0:
+    sys.exit(1)
+point = background + (threshold - background) // 2
+pending = dirty + writeback
+if pending <= point:
+    sys.exit(1)
+print(f"disk write backlog {pending} pages (nr_dirty {dirty} + nr_writeback {writeback}) above {point} (between nr_dirty_background_threshold {background} and nr_dirty_threshold {threshold})")
+PY
+}
+
+wait_disk_writes() {
+    local kind=$1 reason wait=${K8S_DEV_DIRTY_WAIT:-180} poll=${K8S_DEV_DIRTY_POLL:-5} attempts attempt
+    reason=$(dirty_stall || true)
+    [ -n "$reason" ] || return 0
+    case $poll in ''|*[!0-9]*|0) poll=1 ;; esac
+    case $wait in ''|*[!0-9]*) wait=180 ;; esac
+    attempts=$(((wait + poll - 1) / poll))
+    echo "k8s-dev: $kind not deployed: $reason; waiting up to ${wait}s for dirty pages to write back" >&2
+    for ((attempt = 0; attempt < attempts; attempt++)); do
+        sleep "$poll"
+        reason=$(dirty_stall || true)
+        [ -n "$reason" ] || return 0
+    done
+    echo "k8s-dev: $kind not deployed: $reason; still stalled after ${wait}s" >&2
+    return 1
+}
+
 roll_out() {
     local kind=$1 ref=$2 revision=${3:-} previous previous_revision
     previous=$(cat "$records/$kind-image" 2>/dev/null || true)
     previous_revision=$(cat "$records/$kind-revision" 2>/dev/null || true)
     import_image "$ref"
+    wait_disk_writes "$kind" || return 1
     printf '%s\n' "$ref" > "$records/$kind-image"
     [ -z "$revision" ] || printf '%s\n' "$revision" > "$records/$kind-revision"
     if [ -s "$records/backend-image" ] && [ -s "$records/gateway-image" ]; then
@@ -312,7 +361,7 @@ elif free <= limit + margin:
 }
 
 check_health() {
-    local alerts=() d spec ready since now age disk joined
+    local alerts=() d spec ready since now age disk dirty joined
     now=${K8S_DEV_NOW:-$(date +%s)}
     for d in backend gateway; do
         spec=$(k get deploy "$d" -o jsonpath='{.spec.replicas}' 2>/dev/null || true)
@@ -333,6 +382,8 @@ check_health() {
     done
     disk=$(disk_alert || true)
     [ -n "$disk" ] && alerts+=("$disk")
+    dirty=$(dirty_stall || true)
+    [ -n "$dirty" ] && alerts+=("$dirty")
     if [ "${#alerts[@]}" -gt 0 ]; then
         printf -v joined '%s; ' "${alerts[@]}"
         echo "k8s-dev: ${joined%; }"

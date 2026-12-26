@@ -66,7 +66,7 @@ cmd_sync() {
     git -C "$checkout" merge --ff-only -q "$want" || { echo "gateway: $checkout does not fast-forward to origin/main" >&2; return 2; }
     echo "gateway: building ${want:0:7} (log $state/build.log)"
     if ! "$here/heavy.sh" "${k8s[@]}" deploy-gateway "$checkout" "$want" > "$state/build.log" 2>&1; then
-        echo "gateway: build failed for ${want:0:7} (see $state/build.log); deployed stays $(short "$have")"
+        echo "gateway: rollout failed for ${want:0:7} (see $state/build.log); deployed stays $(short "$have")"
         return 1
     fi
     printf '%s\n' "$want" > "$state/REVISION"
