@@ -291,7 +291,7 @@ SCENES
         [ ! -e "$FAKE_GITHUB/reruns" ] || fail "a run past its two re-queues was re-queued again"
     done
 
-    for ios in red red-requeued overran; do
+    for ios in red red-requeued overran timeout; do
         scene "app checks lack the iOS result, iOS $ios: RED"
         fake_checks "$c1" 10 no-ios "$ios"
         GATE_CI_WAIT=0 gate; exits 1; main_at "$c0"; tagged 0; went_out "$c1" "$c0"; says "^RED ${c1:0:7}: app checks failed on CI"

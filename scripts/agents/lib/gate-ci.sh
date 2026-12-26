@@ -34,7 +34,7 @@
 #   starved  <workflow> failed, but only for want of the scarce run's result. A
 #            queued or running scarce run is waited for first
 # A scarce run that lost its place in the queue, was cancelled before it ran a
-# step, or has a job that failed before the build step named by
+# step, or has its own job failed without reaching the build step named by
 # GATE_CI_SCARCE_STEP, says nothing about the commit: it is re-queued on the
 # gate's own initiative while the run is within its first two attempts, except in
 # a dry run (GATE_DRY_RUN), and then reported as no verdict with the job's link.
@@ -84,11 +84,14 @@ gate_ci_poll() {
 #   running    on a runner
 #   cancelled  somebody or a newer run cancelled it on its runner
 #   rerunning  an attempt failed and another one is unfinished
-#   setup      a job failed before the build step, so it says nothing about the commit
+#   setup      the workflow's own job failed before it reached the build step, so it
+#              says nothing about the commit
 #   failed     a job failed at or after the build step, or was stopped on its runner
 #              by anything but a cancel
-# GATE_CI_SCARCE_STEP names the step where the commit's own build or test starts;
-# without it a job's step failure is failed, and a job that ran no step is still setup.
+# gate_ci_scarce_names names the workflow, its waiting job, the job that does the
+# work (GATE_CI_SCARCE_RUN_JOB) and the step where the commit's own build or test
+# starts (GATE_CI_SCARCE_STEP); only that job may be setup for a step failure, and
+# without the step named its step failures are failed.
 gate_ci_run_state() {
     local slug=$1 workflow=$2 sha=$3 run id attempt status conclusion jobs failed ran idle stopped idleurl stopurl job notes
     run=$(${GATE_GH:-gh} api "repos/$slug/actions/runs?head_sha=$sha&per_page=100" \
@@ -133,24 +136,24 @@ gate_ci_run_state() {
 }
 
 # gate_ci_no_verdict <job json>: the job says nothing about the commit when it ran
-# no step at all, or when it failed without reaching the build step named by
-# GATE_CI_SCARCE_STEP: a job lists only the steps that ran, so that step is absent
-# from a job that failed before it. Shared with lib/pr-green.sh.
+# no step at all, or when it is the scarce workflow's own job and its build step
+# GATE_CI_SCARCE_STEP is listed as skipped or not concluded. Any other job, and a
+# job whose steps no longer list that step, is a verdict. Shared with
+# lib/pr-green.sh.
 gate_ci_no_verdict() {
-    jq -e --arg build "${GATE_CI_SCARCE_STEP:-}" '
-        ([.steps // [] | .[] | select(.conclusion == "failure" or .conclusion == "timed_out")] | first) as $bad
-        | ([.steps // [] | .[] | select(.name == $build)] | first | .number) as $build_at
-        | if ((.steps // []) | length) == 0 then true
-          elif $build == "" then false
-          elif $bad == null then true
-          elif $build_at == null then true
-          else $bad.number < $build_at end' >/dev/null 2>&1 <<< "$1"
+    jq -e --arg job "${GATE_CI_SCARCE_RUN_JOB:-}" --arg build "${GATE_CI_SCARCE_STEP:-}" '
+        ((.steps // []) | length) as $n
+        | ([.steps // [] | .[] | select(.name == $build)] | first) as $build_step
+        | if $n == 0 then true
+          elif $job == "" or .name != $job or $build == "" then false
+          elif $build_step == null then false
+          else ($build_step.conclusion == null or $build_step.conclusion == "skipped") end' >/dev/null 2>&1 <<< "$1"
 }
 
 # gate_ci_setup_run <slug> <run id> <attempt>: the link of the first job that
 # failed in <attempt>, when every one of them says nothing about the commit
-# (gate_ci_no_verdict); nothing when one failed at or after its build step, and
-# unreadable when GitHub did not list them.
+# (gate_ci_no_verdict); nothing when one is a verdict, and unreadable when GitHub
+# did not list them.
 gate_ci_setup_run() {
     local slug=$1 id=$2 attempt=$3 jobs job link=
     case $attempt in ''|*[!0-9]*) return 0 ;; esac
@@ -162,6 +165,17 @@ gate_ci_setup_run() {
         [ -n "$link" ] || link=$(jq -r '.html_url // ""' <<< "$job")
     done <<< "$jobs"
     echo "$link"
+}
+
+# gate_ci_scarce_names <repo>: the names of the repo's scarce workflow, the job of
+# the main workflow that waits for it, the job of the scarce workflow that does the
+# work, and the step where that job's own build or test starts. Unset for a repo
+# without a scarce runner.
+gate_ci_scarce_names() {
+    case $1 in
+        app) GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run" GATE_CI_SCARCE_RUN_JOB="iOS simulator app and tests" GATE_CI_SCARCE_STEP="Build iOS simulator app" ;;
+        *) unset GATE_CI_SCARCE GATE_CI_SCARCE_JOB GATE_CI_SCARCE_RUN_JOB GATE_CI_SCARCE_STEP ;;
+    esac
 }
 
 # gate_ci_scarce_left <slug> <workflow> <sha> <run id>: gate_ci_run_state of the

@@ -14,13 +14,22 @@
 #   second attempt), setup-again (the same on its third attempt), evicted (a newer
 #   commit's run replaced it), withdrawn (cancelled while its job was queued),
 #   withdrawn-again (the same on its third attempt), stopped (cancelled on its
-#   runner), overran (GitHub stopped it at its time limit), none. A job's steps
-#   are "setup" or "test" when the case says so.
+#   runner), overran (GitHub stopped it at its time limit), timeout (its simulator
+#   tests hung), none.
+#
+# The jobs' steps come from ci-jobs.json next to this file: sim-setup, sim-tests,
+# sim-timeout and sim-none are the simulator job's real steps with the failing,
+# timed-out or missing attempt marked, and android-host, wait-ios and app-checks
+# are real failed jobs of other work. red, setup and timeout use them; the rest get
+# one step named "step" with the job's conclusion.
 #
 # $FAKE_GITHUB/reruns lists the runs that were re-queued, $FAKE_GITHUB/ended those
-# that were force-cancelled. Every commit's runs are pushes to edge.
+# that were force-cancelled. Every commit's runs are pushes to edge. A re-queue
+# advances the run's attempt to queued, as GitHub does.
 # $FAKE_GITHUB/at-<n>, when executable, runs before the n-th lookup of a commit's
 # runs, so a test can change the answers while a gate waits.
+
+ci_jobs=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ci-jobs.json
 
 fake_github() {
     FAKE_GITHUB=$1 GATE_GH=$1/gh
@@ -71,19 +80,16 @@ _fake_run() {
           conclusion: (if $conclusion == "-" then null else $conclusion end), html_url: "https://ci/runs/\($id)"}'
 }
 
+fake_job_steps() { if [ -z "$1" ]; then echo '[]'; else jq -c --arg k "$1" '.[$k].steps' "$ci_jobs"; fi; }
+
 _fake_job() {
-    jq -nc --argjson id "$1" --argjson attempt "$2" --arg status "$3" --arg conclusion "$4" --argjson runner "$5" --arg name "$6" --arg how "${7:-}" \
+    jq -nc --argjson id "$1" --argjson attempt "$2" --arg status "$3" --arg conclusion "$4" --argjson runner "$5" --arg name "$6" --argjson steps "${7:-[]}" \
         '{id: $id, run_attempt: $attempt, status: $status, name: $name, runner_id: $runner,
           conclusion: (if $conclusion == "-" then null else $conclusion end),
           html_url: "https://ci/jobs/\($id)",
-          steps: (if $runner > 0 then
-              (if $how == "setup" then
-                  [{number: 1, name: "Set up job", conclusion: "success"}, {number: 2, name: "Run actions/checkout@v7", conclusion: "failure"}]
-               elif $how == "test" then
-                  [{number: 1, name: "Run actions/checkout@v7", conclusion: "success"}, {number: 2, name: "Build iOS simulator app", conclusion: "success"}, {number: 3, name: "Run iOS simulator tests", conclusion: "failure"}]
-               else
-                  [{number: 1, name: "step", conclusion: (if $conclusion == "-" then null else $conclusion end)}]
-               end) else [] end)}'
+          steps: (if $runner == 0 then []
+                  elif ($steps | length) > 0 then $steps
+                  else [{number: 1, name: "step", conclusion: (if $conclusion == "-" then null else $conclusion end)}] end)}'
 }
 
 _fake_jobs() { jq -s '{total_count: length, jobs: .}' > "$FAKE_GITHUB/jobs-$1.new" && mv "$FAKE_GITHUB/jobs-$1.new" "$FAKE_GITHUB/jobs-$1"; }
@@ -121,11 +127,12 @@ fake_checks() {
         requeued) attempt=2 first='completed cancelled 0' ;;
         running) status=in_progress last='in_progress - 7' ;;
         green) status=completed conclusion=success last='completed success 7' ;;
-        red) status=completed conclusion=failure last='completed failure 7' how=test ;;
-        red-requeued) attempt=2 first='completed failure 7' how=test ;;
-        setup) status=completed conclusion=failure last='completed failure 7' how=setup ;;
-        setup-twice) attempt=2 status=completed conclusion=failure last='completed failure 7' how=setup ;;
-        setup-again) attempt=3 status=completed conclusion=failure last='completed failure 7' how=setup ;;
+        red) status=completed conclusion=failure last='completed failure 7' how=sim-tests ;;
+        red-requeued) attempt=2 first='completed failure 7' how=sim-tests ;;
+        setup) status=completed conclusion=failure last='completed failure 7' how=sim-setup ;;
+        setup-twice) attempt=2 status=completed conclusion=failure last='completed failure 7' how=sim-setup ;;
+        setup-again) attempt=3 status=completed conclusion=failure last='completed failure 7' how=sim-setup ;;
+        timeout) status=completed conclusion=failure last='completed timed_out 7' how=sim-timeout ;;
         evicted) status=completed conclusion=cancelled last= ;;
         withdrawn) status=completed conclusion=cancelled last='completed cancelled 0' ;;
         withdrawn-again) attempt=3 status=completed conclusion=cancelled last='completed cancelled 0' ;;
@@ -145,8 +152,8 @@ fake_checks() {
         echo '[{"message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]' > "$FAKE_GITHUB/notes-${ios_id}03" ;;
     esac
     {
-        [ -z "$first" ] || _fake_job "${ios_id}01" 1 $first "$sim" "$how"
-        [ -z "$last" ] || _fake_job "${ios_id}0$attempt" "$attempt" $last "$sim" "$how"
+        [ -z "$first" ] || _fake_job "${ios_id}01" 1 $first "$sim" "$(fake_job_steps "$how")"
+        [ -z "$last" ] || _fake_job "${ios_id}0$attempt" "$attempt" $last "$sim" "$(fake_job_steps "$how")"
         [ -z "$last" ] || _fake_job "${ios_id}09" "$attempt" completed skipped 0 'end replaced simulator runs'
     } | _fake_jobs "$ios_id"
     { echo "$run"; _fake_run "$ios_id" 'iOS simulator' "$attempt" "$status" "$conclusion" "$sha"; } |

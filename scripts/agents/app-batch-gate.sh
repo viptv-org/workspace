@@ -66,8 +66,8 @@ state=$HOME/.local/state/viptv-kmp
 apk_dir=$state/apk
 split_dir=$apk_dir/splits
 DEV_BUILDS_STATE=$state
-GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run" GATE_CI_SEEN=
-GATE_CI_SCARCE_STEP="Build iOS simulator app"
+gate_ci_scarce_names app
+GATE_CI_SEEN=
 [ "${GATE_EARLY_DEV_BUILD:-1}" != 0 ] || GATE_CI_SEEN=all
 gate_lock app || exit
 export VIPTV_HEAVY_PRIORITY=1

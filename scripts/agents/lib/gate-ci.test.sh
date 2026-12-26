@@ -249,7 +249,8 @@ echo "a run that lacks a runner is told apart:"
 (
     . "$here/fake-github.sh"
     . "$here/gate-ci.sh"
-    export GATE_CI_WAIT=0 GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run" GATE_CI_SCARCE_STEP="Build iOS simulator app"
+    export GATE_CI_WAIT=0
+    gate_ci_scarce_names app
     n=0 bad=0
     # expect <app checks> <ios> <run state> <verdict> <verdict once the commit was seen> [<re-queued run>]
     # Rows run eight at a time, each against its own fake GitHub.
@@ -286,6 +287,7 @@ echo "a run that lacks a runner is told apart:"
     expect ios-left  setup-twice  setup     waiting   pending 41
     expect ios-left  setup-again  setup     pending   pending
     expect ios-left  lost-again   lost      pending   pending
+    expect ios-left  timeout      failed    pending   pending
     expect ios-left  green        success   pending   pending
     expect ios-left  none         none      pending   pending
     expect job-left  queued       waiting   pending   pending
@@ -309,6 +311,7 @@ echo "a run that lacks a runner is told apart:"
     expect no-ios    setup-twice  setup     waiting   starved 41
     expect no-ios    setup-again  setup     starved   starved
     expect no-ios    lost-again   lost      starved   starved
+    expect no-ios    timeout      failed    failure   failure
     expect no-ios-red queued      waiting   failure   failure
     expect no-ios-red running     running   failure   failure
     expect no-ios-red lost        lost      failure   failure
@@ -389,7 +392,10 @@ echo "a run that lacks a runner is told apart:"
 echo "a newer commit takes over from one that waits for a runner:"
 (
     . "$here/fake-github.sh"
-    export GATE_CI_POLL=0 GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run" GATE_CI_SCARCE_STEP="Build iOS simulator app"
+    . "$here/gate-ci.sh"
+    export GATE_CI_POLL=0
+    gate_ci_scarce_names app
+    export GATE_CI_SCARCE GATE_CI_SCARCE_JOB GATE_CI_SCARCE_RUN_JOB GATE_CI_SCARCE_STEP
     bad=0
     # held <what> <c1> <c2> <c3> <verdict> <commit> <ended runs> <re-queued runs>
     # c1, whose dev builds are out, is held and edge is at c3. A commit is written as
@@ -522,6 +528,31 @@ echo "a newer commit takes over from one that waits for a runner:"
     done
     exit $bad
 ) || fail "taking over"
+
+echo "which job failures say nothing about the commit:"
+(
+    . "$here/gate-ci.sh"
+    . "$here/fake-github.sh"
+    bad=0
+    # quiet <fixture> <quiet|red> [<without the scarce job's name>]
+    quiet() {
+        local fixture=$1 want=$2 how=${3:-} got=red
+        [ "$how" = without ] && { unset GATE_CI_SCARCE_RUN_JOB GATE_CI_SCARCE_STEP; } || gate_ci_scarce_names app
+        gate_ci_no_verdict "$(jq -c --arg k "$fixture" '.[$k]' "$ci_jobs")" && got=quiet
+        echo "  $fixture${how:+ $how}: $got"
+        [ "$got" = "$want" ] || { echo "FAIL: $fixture${how:+ $how}: $got, expected $want" >&2; bad=1; }
+    }
+    quiet sim-setup quiet
+    quiet sim-tests red
+    quiet sim-timeout red
+    quiet sim-none quiet
+    quiet android-host red
+    quiet wait-ios red
+    quiet app-checks red
+    quiet sim-setup red without
+    quiet sim-none quiet without
+    exit $bad
+) || fail "job verdicts"
 
 echo "every gate asks CI first:"
 for gate in "$here"/../*-batch-gate.sh; do

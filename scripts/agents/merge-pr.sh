@@ -13,9 +13,8 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/gate-run.sh"
 . "$here/lib/gate-ci.sh"
 . "$here/lib/pr-green.sh"
-case $repo in
-    app) export GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run" GATE_CI_SCARCE_STEP="Build iOS simulator app" ;;
-esac
+gate_ci_scarce_names "$repo"
+export GATE_CI_SCARCE GATE_CI_SCARCE_JOB GATE_CI_SCARCE_RUN_JOB GATE_CI_SCARCE_STEP
 read -r head branch base < <(gh pr view "$pr" -R "viptv-org/$repo" --json headRefOid,headRefName,baseRefName --jq '"\(.headRefOid) \(.headRefName) \(.baseRefName)"')
 checks=$(pr_green "$repo" "$pr") || [ "${FORCE:-}" = 1 ] || { echo "NOT merged $repo#$pr: checks not green: $checks (FORCE=1 overrides)" >&2; exit 2; }
 method=merge; case $repo in backend|design) method=squash ;; esac
