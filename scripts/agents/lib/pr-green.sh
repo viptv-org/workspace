@@ -13,8 +13,8 @@
 # gates), and the checks that only relay other results, the repo's full check and
 # the job that waits for the scarce run, when every other failing check says
 # nothing either. A setup failure is waited for only while the run is within its
-# first two attempts: the macOS re-queue sweep reruns it that often, after that it
-# is failed.
+# first GATE_CI_SETUP_ATTEMPTS attempts: the macOS re-queue sweep reruns it that
+# often, after that it is failed.
 #
 # GitHub lists no jobs of a workflow run that waits for its concurrency group, so
 # passing checks prove nothing until the full check is among them. A job that never
@@ -52,7 +52,7 @@ pr_quiet_failures() {
         case $link in */actions/runs/*/job/*) id=${link##*/} ;; *) return 0 ;; esac
         json=$(gh api "repos/viptv-org/$repo/actions/jobs/$id" 2>/dev/null) || return 0
         gate_ci_no_verdict "$json" || return 0
-        if jq -e '((.steps // []) | length) > 0 and ((.run_attempt // 1) > 2)' >/dev/null 2>&1 <<< "$json"; then return 0; fi
+        if jq -e --argjson n "$GATE_CI_SETUP_ATTEMPTS" '((.steps // []) | length) > 0 and ((.run_attempt // 1) > $n)' >/dev/null 2>&1 <<< "$json"; then return 0; fi
         quiet="$quiet, $name"
     done <<< "$(jq -r '.[] | select(.bucket == "fail") | "\(.name)\t\(.link)"' <<< "$checks")"
     if [ "$others" = 1 ]; then quiet="$quiet$relay"; fi

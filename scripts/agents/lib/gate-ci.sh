@@ -40,7 +40,8 @@
 # no verdict with the job's link. A run that lost its place in the queue is
 # re-queued as often as GitHub gives up on it: Macs are scarce and another place
 # in line costs nothing. One cancelled before a step or failed at setup is
-# re-queued only within its first two attempts.
+# re-queued only within its first GATE_CI_SETUP_ATTEMPTS attempts (2, as many as
+# the app's macOS re-queue sweep reruns it).
 # GATE_CI_SCARCE_STATE, GATE_CI_SCARCE_RUN, GATE_CI_SCARCE_ATTEMPT,
 # GATE_CI_SCARCE_LINK and GATE_CI_SCARCE_LEFT then hold what gate_ci_scarce_left
 # found, for the gate's message. A failure at or after that step is RED at once.
@@ -53,6 +54,8 @@
 # moves don't count towards GATE_CI_MOVES. A scarce run that has a runner is never
 # given up: its commit is kept, and neither that run nor the commit's other runs
 # are force-cancelled.
+
+GATE_CI_SETUP_ATTEMPTS=${GATE_CI_SETUP_ATTEMPTS:-2}
 
 . "$(dirname -- "${BASH_SOURCE[0]}")/git-net.sh"
 
@@ -212,7 +215,7 @@ gate_ci_weigh_scarce() {
     read -r GATE_CI_SCARCE_STATE GATE_CI_SCARCE_RUN GATE_CI_SCARCE_ATTEMPT GATE_CI_SCARCE_LINK <<< "$(gate_ci_scarce_left "$1" "$2" "$3" "${GATE_CI_URL##*/}")"
     case $GATE_CI_SCARCE_STATE in
         lost) requeue=1 ;;
-        unstarted|setup) if [ "${GATE_CI_SCARCE_ATTEMPT:-1}" -le 2 ]; then requeue=1; fi ;;
+        unstarted|setup) if [ "${GATE_CI_SCARCE_ATTEMPT:-1}" -le "$GATE_CI_SETUP_ATTEMPTS" ]; then requeue=1; fi ;;
     esac
     if [ -n "${requeue:-}" ]; then
         gate_ci_requeue "$1" "$GATE_CI_SCARCE_RUN" "$GATE_CI_SCARCE_STATE"
