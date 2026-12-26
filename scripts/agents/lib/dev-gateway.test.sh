@@ -50,7 +50,13 @@ cat > "$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$FAKE_LOG"
 case "$*" in
-    contract*) echo "contract ${VIPTV_HEAVY_PRIORITY:-none}" >> "$FAKE_PRIORITY"; [ -z "${FAKE_CONTRACT_FAIL:-}" ] ;;
+    contract*)
+        echo "contract ${VIPTV_HEAVY_PRIORITY:-none}" >> "$FAKE_PRIORITY"
+        n=$(( $(cat "$FAKE_CONTRACT_CALLS" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE_CONTRACT_CALLS"
+        [ -z "${FAKE_MOVES_BACKEND:-}" ] || "$FAKE_MOVES_BACKEND"
+        [ -z "${FAKE_CONTRACT_FAIL:-}" ] || exit 1
+        [ -z "${FAKE_CONTRACT_FAIL_SECOND:-}" ] || [ "$n" -lt 2 ] || exit 1
+        ;;
 esac
 EOF
 cat > "$tmp/bin/podman" <<'EOF'
@@ -73,12 +79,38 @@ git -C "$backend" commit -q --allow-empty -m b && git -C "$backend" push -q orig
 pin() { printf '{"playback-gateway":{"revision":"%s"}}\n' "$1" > "$backend/server/shared/NATIVE_CONTRACTS.json"; }
 pin "$c1"
 printf '#!/usr/bin/env bash\ndocker contract "$1"\n' > "$backend/scripts/check-gateway-container.sh"
-cat > "$tmp/update" <<EOF
+mkdir -p "$tmp/kmp" "$tmp/kmp-state"
+cat > "$tmp/kmp/kmp.sh" <<'SH'
 #!/usr/bin/env bash
-echo updated >> "$tmp/update.log"
-timeout 10 "$script" sync >> "$tmp/update.log" 2>&1 || echo "nested sync failed" >> "$tmp/update.log"
+set -euo pipefail
+SELF=$(readlink -f "$0")
+DIR=$(dirname "$SELF")
+source "$DIR/config.env"
+say() { printf '%s\n' "$*" >> "$KMP_STATE/kmp.log"; }
+say "kmp $* KMP_BACKEND=$KMP_BACKEND"
+case "${1:-} ${2:-}" in
+    "build backend")
+        [ -z "${FAKE_BUILD_FAIL:-}" ] || { echo "build failed" >&2; exit 1; }
+        mkdir -p "$KMP_STATE/bin"
+        git -C "$KMP_BACKEND" rev-parse HEAD > "$KMP_STATE/bin/REVISION"
+        [ -z "${FAKE_REVISION:-}" ] || echo "$FAKE_REVISION" > "$KMP_STATE/bin/REVISION"
+        say "built $(cat "$KMP_STATE/bin/REVISION")" ;;
+    "backup update") say "backup update at $(cat "$KMP_STATE/bin/REVISION")" ;;
+    "restart backend") say "restarted $(cat "$KMP_STATE/bin/REVISION")" ;;
+    *) echo "kmp stub: $*" >&2; exit 1 ;;
+esac
+SH
+chmod +x "$tmp/kmp/kmp.sh"
+cat > "$tmp/kmp/config.env" <<EOF
+KMP_ROOT=$tmp
+KMP_BACKEND=$backend
+KMP_APP=$tmp/app
+KMP_STATE=$tmp/kmp-state
+KMP_JOBS=8
+KMP_CARGO_TARGET=$tmp/target
 EOF
-chmod +x "$tmp/update"
+kmp_log=$tmp/kmp-state/kmp.log
+log() { grep -E -- "$@" "$kmp_log" 2>/dev/null; }
 cat > "$tmp/move-main" <<EOF
 #!/usr/bin/env bash
 [ ! -e "$tmp/moved" ] || exit 0
@@ -90,7 +122,7 @@ chmod +x "$tmp/move-main"
 
 unset VIPTV_HEAVY_PRIORITY
 export FAKE_LOG=$tmp/docker.log FAKE_PRIORITY=$tmp/priority VIPTV_HEAVY_SLOT=test DEV_GATEWAY_CHECKOUT=$tmp/gateway DEV_GATEWAY_STATE=$state \
-    DEV_GATEWAY_K8S=$tmp/bin/k8s DEV_GATEWAY_DOCKER=$tmp/bin/docker DEV_BACKEND_UPDATE=$tmp/update
+    DEV_GATEWAY_K8S=$tmp/bin/k8s DEV_GATEWAY_DOCKER=$tmp/bin/docker DEV_BACKEND_KMP=$tmp/kmp/kmp.sh FAKE_BACKEND=$backend FAKE_CONTRACT_CALLS=$tmp/contract-calls
 run() { : > "$FAKE_LOG"; out=$(timeout 30 "$script" "$@" 2>&1); code=$?; }
 head_of() { git -C "$tmp/gateway" rev-parse HEAD; }
 
@@ -152,19 +184,21 @@ FAKE_CONTRACT_FAIL=1 run check "$backend"
 [ $code = 1 ] && grep -q 'DRIFT.*contract' <<<"$out" || fail "a failing contract test passed the check ($code): $out"
 
 echo "release:"
-rm -f "$tmp/update.log"
+rm -f "$kmp_log"
 FAKE_CONTRACT_FAIL=1 run release "$backend"
 [ $code = 1 ] || fail "release with a failing check exited $code: $out"
-[ ! -e "$tmp/update.log" ] || fail "release updated the dev backend after a failing check"
+[ ! -e "$kmp_log" ] || fail "release updated the dev backend after a failing check"
 GATE_DRY_RUN=1 run release "$backend"
-[ ! -e "$tmp/update.log" ] || fail "a dry-run release updated the dev backend"
+[ ! -e "$kmp_log" ] || fail "a dry-run release updated the dev backend"
 run release "$backend"
 [ $code = 0 ] || fail "release exited $code: $out"
-grep -q updated "$tmp/update.log" || fail "release did not update the dev backend: $out"
-grep -q 'gateway current' "$tmp/update.log" || fail "the dev backend update could not sync the gateway: $(cat "$tmp/update.log")"
+grep -q "^kmp build backend KMP_BACKEND=$backend$" "$kmp_log" || fail "the build did not run from the tested checkout: $(cat "$kmp_log" 2>/dev/null)"
+grep -q "^backup update at " "$kmp_log" || fail "release did not back the dev database up before the restart: $(cat "$kmp_log" 2>/dev/null)"
+grep -q "^restarted " "$kmp_log" || fail "release did not restart the dev backend: $(cat "$kmp_log" 2>/dev/null)"
+[ "$(tail -1 <<<"$out")" = "dev backend updated to $(git -C "$backend" rev-parse HEAD)" ] || fail "release did not name the deployed commit last: $out"
 
 echo "release refuses a backend clone behind origin/main:"
-rm -f "$tmp/update.log"
+rm -f "$kmp_log"
 behind=$tmp/behind
 git clone -q "$tmp/backend-origin.git" "$behind" 2>/dev/null
 cp -r "$backend/server" "$backend/scripts" "$behind"
@@ -173,7 +207,7 @@ run release "$behind"
 [ $code = 2 ] || fail "release of a clone behind main exited $code: $out"
 grep -qF "1 commit(s) behind origin/main" <<<"$out" && grep -qF "git -C $behind merge --ff-only origin/main" <<<"$out" ||
     fail "release did not say how to fast-forward the clone: $out"
-[ ! -s "$FAKE_LOG" ] && [ ! -e "$tmp/update.log" ] || fail "release of a clone behind main went on: $(cat "$FAKE_LOG")"
+[ ! -s "$FAKE_LOG" ] && [ ! -e "$kmp_log" ] || fail "release of a clone behind main went on: $(cat "$FAKE_LOG")"
 git -C "$behind" merge -q --ff-only origin/main
 git -C "$behind" commit -q --allow-empty -m "ahead of main"
 run release "$behind"
@@ -196,14 +230,16 @@ released=$(grep -A1 'promote.sh" backend' "$gate" | grep -c release_dev)
 grep -A3 'GATE_DRY_RUN' "$gate" | grep -q 'dev-gateway.sh" release' || fail "the backend gate's dry run skips the dev release"
 
 echo "release when main moves on during the build:"
-rm -f "$tmp/update.log" "$tmp/moved"
+rm -f "$kmp_log" "$tmp/moved"
 commit "built during a main that moves" > /dev/null
 FAKE_MOVES_MAIN=$tmp/move-main run release "$backend"
 moved=$(git -C "$tmp/seed" rev-parse HEAD)
 [ $code = 0 ] || fail "release while main moved on exited $code: $out"
-grep -q updated "$tmp/update.log" || fail "release held the dev backend back for a main that moved on: $out"
+grep -q "^restarted " "$kmp_log" || fail "release held the dev backend back for a main that moved on: $out"
 [ "$(grep -c 'moved on' <<<"$out")" = 1 ] || fail "release did not say in one line that main moved on: $out"
 grep -qE "gateway main moved on to ${moved:0:7} during the build" <<<"$out" || fail "release did not name the main that moved on: $out"
+run sync
+[ $code = 0 ] || fail "the sync after the release exited $code: $out"
 [ "$(cat "$state/REVISION")" = "$moved" ] || fail "the sync after the release did not roll out ${moved:0:7}: $(cat "$state/REVISION")"
 
 commit "main after the build" > /dev/null
@@ -213,17 +249,107 @@ run sync
 [ "$(cat "$state/REVISION")" = "$(git -C "$tmp/seed" rev-parse HEAD)" ] || fail "the next sync did not roll out the main that moved on"
 
 pin "$side"
-rm -f "$tmp/update.log" "$tmp/moved"
+rm -f "$kmp_log" "$tmp/moved"
 commit "a main without the pin" > /dev/null
 FAKE_MOVES_MAIN=$tmp/move-main run release "$backend"
 [ $code = 1 ] && grep -q 'DRIFT.*pinned' <<<"$out" || fail "a build-time main that lacks the backend's pin passed ($code): $out"
-[ ! -e "$tmp/update.log" ] || fail "release updated the dev backend while main moved on without the pin"
+[ ! -e "$kmp_log" ] || fail "release updated the dev backend while main moved on without the pin"
 
 pin "$(git -C "$tmp/seed" rev-parse HEAD)"
-rm -f "$tmp/update.log" "$tmp/moved"
+rm -f "$kmp_log" "$tmp/moved"
 FAKE_CONTRACT_FAIL=1 FAKE_MOVES_MAIN=$tmp/move-main run release "$backend"
 [ $code = 1 ] && grep -q 'DRIFT.*contract' <<<"$out" || fail "a failing contract test during a build passed ($code): $out"
-[ ! -e "$tmp/update.log" ] || fail "release updated the dev backend after a failing contract test"
+[ ! -e "$kmp_log" ] || fail "release updated the dev backend after a failing contract test"
+
+echo "the dev backend is built from the tested checkout:"
+wtb=$tmp/backend-wt
+git -C "$backend" worktree add -q --detach "$wtb" origin/main 2>/dev/null
+cp -r "$backend/server" "$backend/scripts" "$wtb/"
+printf 'tracked\n' > "$wtb/server/TRACKED"
+git -c user.name=t -c user.email=t@example.invalid -C "$wtb" add server/TRACKED
+git -c user.name=t -c user.email=t@example.invalid -C "$wtb" commit -q -m "tracked file"
+git -C "$wtb" push -q origin HEAD:main
+git -C "$backend" fetch -q origin main && git -C "$backend" merge -q --ff-only origin/main
+pin "$c1"
+cp "$backend/server/shared/NATIVE_CONTRACTS.json" "$wtb/server/shared/"
+git init -q "$tmp/backend-seed"
+git -C "$tmp/backend-seed" remote add origin "$tmp/backend-origin.git"
+git -C "$tmp/backend-seed" fetch -q origin main
+git -C "$tmp/backend-seed" checkout -q -B main FETCH_HEAD
+# move_backend <message> [<clone>]: main moves while the contract test runs; the
+# main clone follows it when named.
+move_backend() {
+    printf '#!/usr/bin/env bash\n[ ! -e %q ] || exit 0\n: > %q\ngit -c user.name=t -c user.email=t@example.invalid -C %q commit -q --allow-empty -m %q &&\ngit -C %q push -q origin HEAD:main\n%s\n' \
+        "$tmp/backend-moved" "$tmp/backend-moved" "$tmp/backend-seed" "$1" "$tmp/backend-seed" \
+        "$([ -n "${2:-}" ] && printf 'git -C %q fetch -q origin main && git -C %q merge -q --ff-only origin/main' "$2" "$2")" > "$tmp/move-backend"
+    chmod +x "$tmp/move-backend"
+}
+
+rm -f "$kmp_log" "$tmp/backend-moved" "$tmp/contract-calls"
+move_backend "merged during the contract test" "$backend"
+tested=$(git -C "$wtb" rev-parse HEAD)
+FAKE_MOVES_BACKEND=$tmp/move-backend run release "$wtb"
+moved=$(git -C "$backend" rev-parse HEAD)
+[ $code = 0 ] || fail "release of a worktree while main moved exited $code: $out"
+[ "$moved" != "$tested" ] || fail "the fixture did not move main: $tested"
+[ "$(grep -c "^restarted " "$kmp_log")" = 1 ] || fail "the dev backend was not restarted once: $(cat "$kmp_log" 2>/dev/null)"
+grep -q "^kmp build backend KMP_BACKEND=$wtb$" "$kmp_log" ||
+    fail "the build did not run from the tested worktree: $(cat "$kmp_log" 2>/dev/null)"
+grep -q "^built $tested$" "$kmp_log" || fail "the tested commit was not what got built: $(cat "$kmp_log" 2>/dev/null)"
+grep -q "^restarted $tested$" "$kmp_log" || fail "the tested commit was not what got restarted: $(cat "$kmp_log" 2>/dev/null)"
+[ "$(tail -1 <<<"$out")" = "dev backend updated to $tested" ] || fail "release did not name the deployed commit last: $out"
+grep -q "backend main has moved on to ${moved:0:7}" <<<"$out" || fail "release did not say main had moved on: $out"
+[ "$(git -C "$backend" rev-parse HEAD)" = "$moved" ] || fail "the main backend clone was not fast-forwarded to $moved"
+[ "$(git -C "$wtb" rev-parse HEAD)" = "$tested" ] || fail "the worktree moved"
+
+echo "a clone ahead of main is what goes out:"
+rm -f "$kmp_log" "$tmp/backend-moved"
+git -C "$wtb" fetch -q origin main && git -C "$wtb" checkout -q --detach origin/main
+git -c user.name=t -c user.email=t@example.invalid -C "$wtb" commit -q --allow-empty -m "edge ahead of main"
+ahead=$(git -C "$wtb" rev-parse HEAD)
+main=$(git -C "$backend" rev-parse HEAD)
+[ "$ahead" != "$main" ] || fail "the worktree is not ahead of the main clone"
+run release "$wtb"
+[ $code = 0 ] || fail "release of a worktree ahead of main exited $code: $out"
+grep -q "^built $ahead$" "$kmp_log" || fail "the worktree's commit was not what got built: $(cat "$kmp_log" 2>/dev/null)"
+[ "$(tail -1 <<<"$out")" = "dev backend updated to $ahead" ] || fail "release did not name the deployed commit: $out"
+[ "$(git -C "$backend" rev-parse HEAD)" = "$main" ] || fail "the main clone moved to something other than main"
+grep -q "backend main has moved on" <<<"$out" && fail "release called main moved on when it was behind: $out"
+
+echo "a build failure leaves the dev backend alone:"
+rm -f "$kmp_log" "$tmp/backend-moved"
+FAKE_BUILD_FAIL=1 run release "$wtb"
+[ $code = 1 ] || fail "release with a failing build exited $code: $out"
+grep -q "dev backend build failed for ${ahead:0:7}" <<<"$out" || fail "release did not report the failed build: $out"
+grep -q "^backup update" "$kmp_log" && fail "the database was backed up after a failed build: $(cat "$kmp_log")"
+grep -q "^restarted " "$kmp_log" && fail "the dev backend was restarted after a failed build: $(cat "$kmp_log")"
+grep -q "^dev backend updated" <<<"$out" && fail "release named a deployed commit after a failed build: $out"
+
+echo "a deployed revision that is not the tested one is an error:"
+rm -f "$kmp_log" "$tmp/backend-moved"
+FAKE_REVISION=$main run release "$wtb"
+[ $code = 1 ] || fail "release whose deployed revision differs exited $code: $out"
+grep -q "what went out is $main, not the tested ${ahead:0:7}" <<<"$out" || fail "release did not report the wrong revision: $out"
+grep -q "^dev backend updated" <<<"$out" && fail "release named a deployed commit that was not the tested one: $out"
+
+echo "a checkout that moved during the contract test is refused:"
+rm -f "$kmp_log" "$tmp/backend-moved"
+printf '#!/usr/bin/env bash\n[ ! -e %q ] || exit 0\n: > %q\ngit -c user.name=t -c user.email=t@example.invalid -C %q commit -q --allow-empty -m "worktree moved"\n' \
+    "$tmp/backend-moved" "$tmp/backend-moved" "$wtb" > "$tmp/move-worktree"
+chmod +x "$tmp/move-worktree"
+FAKE_MOVES_BACKEND=$tmp/move-worktree run release "$wtb"
+[ $code = 2 ] || fail "release of a checkout that moved exited $code: $out"
+grep -q "moved to .* during the contract test; not deploying it" <<<"$out" || fail "release did not say the checkout moved: $out"
+[ ! -s "$kmp_log" ] || fail "release built a checkout that had moved: $(cat "$kmp_log")"
+
+echo "a checkout with changed tracked files is refused:"
+rm -f "$kmp_log" "$tmp/backend-moved"
+printf 'changed\n' >> "$wtb/server/TRACKED"
+run release "$wtb"
+[ $code = 2 ] || fail "release of a dirty checkout exited $code: $out"
+grep -q "has changes to tracked files; refusing to build it" <<<"$out" || fail "release did not report the dirty tree: $out"
+[ ! -s "$kmp_log" ] || fail "release built a dirty checkout: $(cat "$kmp_log")"
+git -C "$wtb" checkout -q -- server/TRACKED
 
 [ "$failures" = 0 ] || exit 1
 echo "dev-gateway: ok"

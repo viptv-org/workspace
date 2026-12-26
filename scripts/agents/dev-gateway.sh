@@ -11,13 +11,20 @@
 #                                       revision, and passes the backend's
 #                                       isolated gateway contract test, run on
 #                                       the dev images' builder (rootless podman)
-#   dev-gateway.sh release <backend-dir>  sync, then update the dev backend when
-#                                       the rolled-out gateway contains the
-#                                       backend's pinned gateway revision and
-#                                       passes that contract test; a main that
-#                                       moved on during the build is reported and
-#                                       waits for the next sync or gate; refuses a
-#                                       <backend-dir> behind origin/main
+#   dev-gateway.sh release <backend-dir>  sync, then build and restart the dev
+#                                       backend from <backend-dir> when the
+#                                       rolled-out gateway contains the backend's
+#                                       pinned gateway revision and passes that
+#                                       contract test; a gateway main that moved on
+#                                       during the build is reported and waits for
+#                                       the next sync or gate; refuses a
+#                                       <backend-dir> behind origin/main, one whose
+#                                       commit moved or whose tracked files changed
+#                                       during the contract test, and a dev backend
+#                                       whose revision after the restart is not the
+#                                       tested one. The last line names the deployed
+#                                       commit; a backend main that moved on is
+#                                       named and left to the next gate.
 #
 # Exit: 0 ok, 1 build or check failed, 2 setup problem.
 # GATE_DRY_RUN=1 fetches and compares but never moves the clone, builds, rolls
@@ -27,8 +34,9 @@
 # DEV_GATEWAY_STATE (gateway env file `env`, REVISION, logs; default
 # ~/.local/state/viptv-gateway), DEV_GATEWAY_K8S (default k8s-dev.sh next to
 # this script), DEV_GATEWAY_DOCKER (the contract test's docker command, default
-# lib/docker-on-podman.sh, which says where its images go), DEV_BACKEND_UPDATE
-# (default "<org>/.kmp-dev/kmp.sh update backend").
+# lib/docker-on-podman.sh, which says where its images go), DEV_BACKEND_KMP (the
+# kmp.sh that builds and restarts the dev backend, default
+# "<org>/.kmp-dev/kmp.sh", whose config.env next to it is the dev config).
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
@@ -122,10 +130,28 @@ backend_current() {
     return 2
 }
 
+# kmp_config <config.env> <name>: the value the dev config gives <name>.
+kmp_config() {
+    bash -c '. "$1" >/dev/null 2>&1; printf "%s" "${!2}"' _ "$1" "$2"
+}
+
+# backend_kmp <backend-dir> <kmp-sh>: a copy of kmp.sh beside a config.env that
+# sources the dev config and points KMP_BACKEND at <backend-dir>, so that build and
+# restart work from that checkout and not the main backend clone. Prints its path.
+backend_kmp() {
+    local backend=$1 real dir=$state/kmp-backend
+    real=$(dirname "$(readlink -f "$2")")/config.env
+    [ -f "$real" ] || return 2
+    rm -rf "$dir" && mkdir -p "$dir" || return 2
+    cp "$2" "$dir/kmp.sh" && printf 'source %q\nKMP_BACKEND=%q\n' "$real" "$backend" > "$dir/config.env" || return 2
+    echo "$dir/kmp.sh"
+}
+
 cmd_release() {
-    local backend=${1:?usage: dev-gateway.sh release <backend-dir>} update have want
+    local backend=${1:?usage: dev-gateway.sh release <backend-dir>} kmp have want tested main moved env deployed
     backend_current "$backend" || return
     cmd_sync || return
+    tested=$(git -C "$backend" rev-parse HEAD)
     compatible "$backend" || { echo "dev backend not updated: it would talk to an incompatible gateway"; return 1; }
     if [ -z "$dry" ]; then
         have=$(deployed)
@@ -135,13 +161,38 @@ cmd_release() {
             echo "gateway main moved on to ${want:0:7} during the build; the next sync or gate rolls it out"
         fi
     fi
-    read -ra update <<<"${DEV_BACKEND_UPDATE:-$ORG_ROOT/.kmp-dev/kmp.sh update backend}"
-    [ -x "${update[0]}" ] || { echo "dev backend: no ${update[0]}; skipped"; return 0; }
-    [ -n "$dry" ] && { echo "dry run: would run ${update[*]}"; return 0; }
-    exec 7>&-   # the update syncs the gateway itself and would wait on this lock
-    "${update[@]}" > "$state/backend-update.log" 2>&1 ||
-        { echo "dev backend update failed (see $state/backend-update.log)"; return 1; }
-    echo "dev backend updated"
+    kmp=${DEV_BACKEND_KMP:-$ORG_ROOT/.kmp-dev/kmp.sh}
+    [ -x "$kmp" ] || { echo "dev backend: no $kmp; skipped"; return 0; }
+    [ -n "$dry" ] && { echo "dry run: would build backend ${tested:0:7} and restart the dev backend from it"; return 0; }
+    [ "$(git -C "$backend" rev-parse HEAD)" = "$tested" ] ||
+        { echo "dev backend: $backend moved to $(git -C "$backend" rev-parse --short HEAD) during the contract test; not deploying it" >&2; return 2; }
+    [ -z "$(git -C "$backend" status --porcelain --untracked-files=no)" ] ||
+        { echo "dev backend: $backend has changes to tracked files; refusing to build it" >&2; return 2; }
+    env=$(backend_kmp "$backend" "$kmp") || { echo "dev backend: no config.env beside $kmp" >&2; return 2; }
+    exec 7>&-   # kmp.sh must not inherit the sync lock
+    if ! "$env" build backend > "$state/backend-update.log" 2>&1; then
+        echo "dev backend build failed for ${tested:0:7} (see $state/backend-update.log)"; return 1
+    fi
+    "$env" backup update >> "$state/backend-update.log" 2>&1 ||
+        { echo "dev backend database backup failed (see $state/backend-update.log)"; return 1; }
+    "$env" restart backend >> "$state/backend-update.log" 2>&1 ||
+        { echo "dev backend restart failed for ${tested:0:7} (see $state/backend-update.log)"; return 1; }
+    deployed=$(cat "$(kmp_config "${env%/*}/config.env" KMP_STATE)/bin/REVISION" 2>/dev/null)
+    if [ "$deployed" != "$tested" ]; then
+        echo "dev backend: what went out is ${deployed:-nothing}, not the tested ${tested:0:7} (see $state/backend-update.log)" >&2
+        return 1
+    fi
+    main=$(kmp_config "$(dirname "$(readlink -f "$kmp")")/config.env" KMP_BACKEND)
+    if [ -n "$main" ] && [ "$main" != "$backend" ] &&
+        [ "$(git -C "$main" symbolic-ref -q --short HEAD 2>/dev/null)" = main ] &&
+        [ -z "$(git -C "$main" status --porcelain --untracked-files=no)" ]; then
+        { git_net -C "$main" fetch -q origin main && git -C "$main" merge --ff-only -q origin/main; } || true
+    fi
+    moved=$(git_net -C "$backend" fetch -q origin main && git -C "$backend" rev-parse origin/main) || moved=
+    if [ -n "$moved" ] && [ "$moved" != "$tested" ] && git -C "$backend" merge-base --is-ancestor "$tested" "$moved" 2>/dev/null; then
+        echo "backend main has moved on to ${moved:0:7}; the next gate deploys it"
+    fi
+    echo "dev backend updated to $deployed"
 }
 
 mkdir -p "$state" || exit 2
@@ -150,5 +201,5 @@ case "${1:-}" in
     sync) cmd_sync ;;
     check) cmd_check "${2:-}" ;;
     release) cmd_release "${2:-}" ;;
-    *) sed -n '2,31p' "$0"; exit 2 ;;
+    *) sed -n '2,39p' "$0"; exit 2 ;;
 esac
