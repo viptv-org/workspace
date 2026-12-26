@@ -33,9 +33,14 @@
 #            GATE_CI_SEEN=all), which is waited for like any other
 #   starved  <workflow> failed, but only for want of the scarce run's result. A
 #            queued or running scarce run is waited for first
-# A scarce run that lost its place in the queue is re-queued, except in a dry run
-# (GATE_DRY_RUN). GATE_CI_SCARCE_STATE and GATE_CI_SCARCE_RUN then hold what
-# gate_ci_scarce_left found, for the gate's message.
+# A scarce run that lost its place in the queue, was cancelled before it ran a
+# step, or has a job that failed before the build step named by
+# GATE_CI_SCARCE_STEP, says nothing about the commit: it is re-queued on the
+# gate's own initiative while the run is within its first two attempts, except in
+# a dry run (GATE_DRY_RUN), and then reported as no verdict with the job's link.
+# GATE_CI_SCARCE_STATE, GATE_CI_SCARCE_RUN, GATE_CI_SCARCE_ATTEMPT,
+# GATE_CI_SCARCE_LINK and GATE_CI_SCARCE_LEFT then hold what gate_ci_scarce_left
+# found, for the gate's message. A failure at or after that step is RED at once.
 #
 # While the commit in GATE_CI_SEEN still has no runner, gate_ci_follow moves on to
 # a newer commit of the branch that contains it and whose every other job is green.
@@ -70,49 +75,93 @@ gate_ci_poll() {
 }
 
 # gate_ci_run_state <slug> <workflow> <sha>: what the workflow's own run on that
-# commit is doing, and its id. GitHub concludes a run that never got a runner as a
-# failure, so the state comes from its jobs:
+# commit is doing, as "<state> <run id> <attempt> <job link>". GitHub concludes a
+# run that never got a runner as a failure, so the state comes from its jobs:
 #   success    none    unreadable
 #   waiting    no runner yet
 #   lost       GitHub gave up looking for one, or a newer commit's run took its place
-#   evicted    somebody cancelled it before it got a runner
+#   unstarted  somebody cancelled it before it ran a step
 #   running    on a runner
 #   cancelled  somebody or a newer run cancelled it on its runner
 #   rerunning  an attempt failed and another one is unfinished
-#   failed     a job failed, or was stopped on its runner by anything but a cancel
+#   setup      a job failed before the build step, so it says nothing about the commit
+#   failed     a job failed at or after the build step, or was stopped on its runner
+#              by anything but a cancel
+# GATE_CI_SCARCE_STEP names the step where the commit's own build or test starts;
+# without it a job's step failure is failed, and a job that ran no step is still setup.
 gate_ci_run_state() {
-    local slug=$1 workflow=$2 sha=$3 run id attempt status conclusion jobs failed ran idle stopped job notes
+    local slug=$1 workflow=$2 sha=$3 run id attempt status conclusion jobs failed ran idle stopped idleurl stopurl job notes
     run=$(${GATE_GH:-gh} api "repos/$slug/actions/runs?head_sha=$sha&per_page=100" \
-        --jq "[.workflow_runs[] | select(.name == \"$workflow\" and .event != \"pull_request\")] | sort_by(.id) | (map(select(.conclusion == \"success\")) | last) // last // empty | \"\(.id) \(.run_attempt) \(.status) \(.conclusion // \"-\")\"") || { echo unreadable -; return; }
-    [ -n "$run" ] || { echo none -; return; }
+        --jq "[.workflow_runs[] | select(.name == \"$workflow\" and .event != \"pull_request\")] | sort_by(.id) | (map(select(.conclusion == \"success\")) | last) // last // empty | \"\(.id) \(.run_attempt) \(.status) \(.conclusion // \"-\")\"") || { echo unreadable - - -; return; }
+    [ -n "$run" ] || { echo none - - -; return; }
     read -r id attempt status conclusion <<< "$run"
-    [ "$conclusion" != success ] || { echo "success $id"; return; }
+    [ "$conclusion" != success ] || { echo "success $id $attempt -"; return; }
     jobs=$(${GATE_GH:-gh} api "repos/$slug/actions/runs/$id/jobs?filter=all&per_page=100" \
-        --jq '.jobs[] | select(.conclusion != "skipped") | "\(.run_attempt) \(.id) \(.conclusion // "-") \(if (.runner_id // 0) > 0 or ((.steps // []) | length) > 0 then "ran" else "idle" end)"') || { echo "unreadable $id"; return; }
-    IFS=, read -r failed ran idle stopped <<< "$(awk -v attempt="$attempt" '
+        --jq '.jobs[] | select(.conclusion != "skipped") | "\(.run_attempt) \(.id) \(.conclusion // "-") \(if (.runner_id // 0) > 0 or ((.steps // []) | length) > 0 then "ran" else "idle" end) \(.html_url // "-")"') || { echo "unreadable $id $attempt -"; return; }
+    IFS=, read -r failed ran idle stopped idleurl stopurl <<< "$(awk -v attempt="$attempt" '
         $4 == "ran" && ($3 == "failure" || $3 == "timed_out") { failed = 1 }
         $1 == attempt && $4 == "ran" { ran = 1 }
-        $1 == attempt && $4 == "idle" && $3 == "cancelled" { idle = idle " " $2 }
-        $1 == attempt && $4 == "ran" && $3 == "cancelled" { stopped = stopped " " $2 }
-        END { print failed + 0 "," ran + 0 "," idle "," stopped }' <<< "$jobs")"
+        $1 == attempt && $4 == "idle" && $3 == "cancelled" { idle = idle " " $2; if (idleurl == "") idleurl = $5 }
+        $1 == attempt && $4 == "ran" && $3 == "cancelled" { stopped = stopped " " $2; if (stopurl == "") stopurl = $5 }
+        END { print failed + 0 "," ran + 0 "," idle "," stopped "," idleurl "," stopurl }' <<< "$jobs")"
     if [ "$status" != completed ]; then
-        case $failed$ran in 00) echo "waiting $id" ;; 01) echo "running $id" ;; *) echo "rerunning $id" ;; esac
+        case $failed$ran in 00) echo "waiting $id $attempt -" ;; 01) echo "running $id $attempt -" ;; *) echo "rerunning $id $attempt -" ;; esac
         return
     fi
-    [ "$failed" = 0 ] || { echo "failed $id"; return; }
+    if [ "$failed" != 0 ]; then
+        job=$(gate_ci_setup_run "$slug" "$id" "$attempt")
+        case $job in
+            unreadable) echo "unreadable $id $attempt -" ;;
+            '') echo "failed $id $attempt -" ;;
+            *) echo "setup $id $attempt $job" ;;
+        esac
+        return
+    fi
     for job in $idle; do
-        notes=$(${GATE_GH:-gh} api "repos/$slug/check-runs/$job/annotations" --jq '.[].message') || { echo "unreadable $id"; return; }
-        case $notes in *"was not acquired by Runner"*|*"higher priority waiting request"*) echo "lost $id"; return ;; esac
+        notes=$(${GATE_GH:-gh} api "repos/$slug/check-runs/$job/annotations" --jq '.[].message') || { echo "unreadable $id $attempt -"; return; }
+        case $notes in *"was not acquired by Runner"*|*"higher priority waiting request"*) echo "lost $id $attempt $idleurl"; return ;; esac
     done
     for job in $stopped; do
-        notes=$(${GATE_GH:-gh} api "repos/$slug/check-runs/$job/annotations" --jq '.[].message') || { echo "unreadable $id"; return; }
-        case $notes in *"The run was canceled"*|*"higher priority waiting request"*) echo "cancelled $id"; return ;; esac
+        notes=$(${GATE_GH:-gh} api "repos/$slug/check-runs/$job/annotations" --jq '.[].message') || { echo "unreadable $id $attempt -"; return; }
+        case $notes in *"The run was canceled"*|*"higher priority waiting request"*) echo "cancelled $id $attempt $stopurl"; return ;; esac
     done
     case $conclusion$ran$idle in
-        cancelled0) echo "lost $id" ;;
-        cancelled0*) echo "evicted $id" ;;
-        *) echo "failed $id" ;;
+        cancelled0) echo "lost $id $attempt -" ;;
+        cancelled0*) echo "unstarted $id $attempt $idleurl" ;;
+        *) echo "failed $id $attempt -" ;;
     esac
+}
+
+# gate_ci_no_verdict <job json>: the job says nothing about the commit when it ran
+# no step at all, or when it failed without reaching the build step named by
+# GATE_CI_SCARCE_STEP: a job lists only the steps that ran, so that step is absent
+# from a job that failed before it. Shared with lib/pr-green.sh.
+gate_ci_no_verdict() {
+    jq -e --arg build "${GATE_CI_SCARCE_STEP:-}" '
+        ([.steps // [] | .[] | select(.conclusion == "failure" or .conclusion == "timed_out")] | first) as $bad
+        | ([.steps // [] | .[] | select(.name == $build)] | first | .number) as $build_at
+        | if ((.steps // []) | length) == 0 then true
+          elif $build == "" then false
+          elif $bad == null then true
+          elif $build_at == null then true
+          else $bad.number < $build_at end' >/dev/null 2>&1 <<< "$1"
+}
+
+# gate_ci_setup_run <slug> <run id> <attempt>: the link of the first job that
+# failed in <attempt>, when every one of them says nothing about the commit
+# (gate_ci_no_verdict); nothing when one failed at or after its build step, and
+# unreadable when GitHub did not list them.
+gate_ci_setup_run() {
+    local slug=$1 id=$2 attempt=$3 jobs job link=
+    case $attempt in ''|*[!0-9]*) return 0 ;; esac
+    jobs=$(${GATE_GH:-gh} api "repos/$slug/actions/runs/$id/jobs?filter=all&per_page=100" \
+        --jq ".jobs[] | select(.run_attempt == $attempt) | select(.conclusion == \"failure\" or .conclusion == \"timed_out\") | @json") || { echo unreadable; return; }
+    while IFS= read -r job; do
+        [ -n "$job" ] || continue
+        gate_ci_no_verdict "$job" || return 0
+        [ -n "$link" ] || link=$(jq -r '.html_url // ""' <<< "$job")
+    done <<< "$jobs"
+    echo "$link"
 }
 
 # gate_ci_scarce_left <slug> <workflow> <sha> <run id>: gate_ci_run_state of the
@@ -128,21 +177,30 @@ gate_ci_scarce_left() {
 }
 
 gate_ci_requeue() {
+    local why="it never got a runner"
+    case ${3:-lost} in
+        unstarted) why="it was cancelled before it ran a step" ;;
+        setup) why="it failed before its build step" ;;
+    esac
     [ -z "${GATE_DRY_RUN:-}" ] || return 0
     ${GATE_GH:-gh} api "repos/$1/actions/runs/$2/rerun" -X POST >/dev/null 2>&1 || return 0
-    echo "gate: re-queued $GATE_CI_SCARCE run $2, it never got a runner"
+    echo "gate: re-queued $GATE_CI_SCARCE run $2, $why"
 }
 
 gate_ci_weigh_scarce() {
     local seen=
-    GATE_CI_SCARCE_STATE= GATE_CI_SCARCE_RUN=
+    GATE_CI_SCARCE_STATE= GATE_CI_SCARCE_RUN= GATE_CI_SCARCE_ATTEMPT= GATE_CI_SCARCE_LINK= GATE_CI_SCARCE_LEFT=
     [ -n "${GATE_CI_SCARCE:-}" ] && [ -n "${GATE_CI_SCARCE_JOB:-}" ] || return 0
     case ${GATE_CI_SEEN:-} in "$3"|all) seen=1 ;; esac
-    read -r GATE_CI_SCARCE_STATE GATE_CI_SCARCE_RUN <<< "$(gate_ci_scarce_left "$1" "$2" "$3" "${GATE_CI_URL##*/}")"
-    if [ "$GATE_CI_SCARCE_STATE" = lost ]; then
-        gate_ci_requeue "$1" "$GATE_CI_SCARCE_RUN"
-        GATE_CI_SCARCE_STATE=waiting
-    fi
+    read -r GATE_CI_SCARCE_STATE GATE_CI_SCARCE_RUN GATE_CI_SCARCE_ATTEMPT GATE_CI_SCARCE_LINK <<< "$(gate_ci_scarce_left "$1" "$2" "$3" "${GATE_CI_URL##*/}")"
+    case $GATE_CI_SCARCE_STATE in
+        lost|unstarted|setup)
+            if [ "${GATE_CI_SCARCE_ATTEMPT:-1}" -le 2 ]; then
+                gate_ci_requeue "$1" "$GATE_CI_SCARCE_RUN" "$GATE_CI_SCARCE_STATE"
+                GATE_CI_SCARCE_LEFT=$GATE_CI_SCARCE_STATE
+                GATE_CI_SCARCE_STATE=waiting
+            fi ;;
+    esac
     case $GATE_CI:$GATE_CI_SCARCE_STATE in
         *:waiting)
             if [ -z "$seen" ]; then GATE_CI=waiting
@@ -153,7 +211,7 @@ gate_ci_weigh_scarce() {
         pending:broken) GATE_CI=failure ;;
         failure:unreadable) GATE_CI=pending ;;
         failure:success) GATE_CI=success ;;
-        failure:evicted|failure:cancelled|failure:none) GATE_CI=starved ;;
+        failure:lost|failure:unstarted|failure:setup|failure:cancelled|failure:none) GATE_CI=starved ;;
     esac
 }
 
@@ -161,7 +219,7 @@ gate_ci_read() {
     local slug=$1 workflow=$2 sha=$3 clone=$4 committed result
     committed=$(git -C "$clone" log -1 --format=%ct "$sha" 2>/dev/null || echo 0)
     result=$(gate_ci_poll "$slug" "$workflow" "$sha")
-    GATE_CI_SCARCE_STATE= GATE_CI_SCARCE_RUN=
+    GATE_CI_SCARCE_STATE= GATE_CI_SCARCE_RUN= GATE_CI_SCARCE_ATTEMPT= GATE_CI_SCARCE_LINK= GATE_CI_SCARCE_LEFT=
     GATE_CI=${result%% *}
     GATE_CI_URL=${result#* }
     if [ "$GATE_CI" = none ] && [ $(( $(date +%s) - committed )) -lt "${GATE_CI_APPEAR:-600}" ]; then
@@ -190,7 +248,7 @@ gate_ci() {
         [ "$(date +%s)" -lt "$deadline" ] || break
         sleep "${GATE_CI_POLL:-60}"
     done
-    export GATE_CI GATE_CI_URL
+    export GATE_CI GATE_CI_URL GATE_CI_SCARCE_STATE GATE_CI_SCARCE_RUN GATE_CI_SCARCE_ATTEMPT GATE_CI_SCARCE_LINK GATE_CI_SCARCE_LEFT
 }
 
 gate_ci_newer() {

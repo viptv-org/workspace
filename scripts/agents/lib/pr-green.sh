@@ -3,9 +3,14 @@
 #
 #   pr_green <repo> <pr>   prints one line, exits 0 only for "green"
 #
-# "waiting: ..."     a check is unfinished or cancelled, the repo's full check isn't listed, or a workflow run for the head commit is unfinished
+# "waiting: ..."     a check is unfinished or cancelled, the repo's full check isn't listed, a workflow run for the head commit is unfinished, or the only failing checks say nothing about the commit
 # "failed: ..."      everything finished and something isn't green
 # "unreadable: ..."  GitHub didn't list the checks or the head commit's workflow runs
+#
+# A failing check whose job ran no step, or failed before the build step named by
+# GATE_CI_SCARCE_STEP, is waited for instead of failed: it is GitHub's or the
+# machine's fault, not the PR's (lib/gate-ci.sh gate_ci_no_verdict, the same rule
+# as the gates).
 #
 # GitHub lists no jobs of a workflow run that waits for its concurrency group, so
 # passing checks prove nothing until the full check is among them. A job that never
@@ -13,6 +18,8 @@
 #
 # The head commit's workflow runs are read only once the checks look green, so a
 # run that isn't completed still blocks even when GitHub has dropped its jobs.
+
+. "$(dirname -- "${BASH_SOURCE[0]}")/gate-ci.sh"
 
 pr_full_check() {
     case $1 in
@@ -26,11 +33,25 @@ pr_full_check() {
     esac
 }
 
+# pr_quiet_failures <repo> <checks json>: the failing checks that say nothing about
+# the commit, separated by commas; nothing when one of them failed at or after its
+# build step, or when its job can't be read.
+pr_quiet_failures() {
+    local repo=$1 checks=$2 quiet= name link id json
+    while IFS=$'\t' read -r name link; do
+        case $link in */actions/runs/*/job/*) id=${link##*/} ;; *) return 0 ;; esac
+        json=$(gh api "repos/viptv-org/$repo/actions/jobs/$id" 2>/dev/null) || return 0
+        gate_ci_no_verdict "$json" || return 0
+        quiet="$quiet, $name"
+    done <<< "$(jq -r '.[] | select(.bucket == "fail") | "\(.name)\t\(.link)"' <<< "$checks")"
+    printf '%s' "${quiet#, }"
+}
+
 pr_green() {
     local repo=$1 pr=$2 full list error line sha runs
     full=$(pr_full_check "$repo") || { echo "unreadable: no full check is known for $repo"; return 1; }
     error=$(mktemp)
-    list=$(gh pr checks "$pr" -R "viptv-org/$repo" --json name,bucket 2>"$error") || true
+    list=$(gh pr checks "$pr" -R "viptv-org/$repo" --json name,bucket,link 2>"$error") || true
     if [ -z "$list" ] && [ -z "$full" ] && grep -q '^no checks reported' "$error"; then list='[]'; fi
     rm -f "$error"
     line=$(jq -r --arg full "$full" '
@@ -42,6 +63,11 @@ pr_green() {
         elif $full != "" and (any($all[]; .name == $full and .bucket == "pass") | not) then "waiting: \($full) has not reported"
         else "green" end' 2>/dev/null <<<"$list") || line=
     [ -n "$line" ] || line='unreadable: GitHub did not list the checks'
+    case $line in
+        failed:*)
+            quiet=$(pr_quiet_failures "$repo" "$list")
+            [ -z "$quiet" ] || line="waiting: $quiet says nothing about the commit" ;;
+    esac
     if [ "$line" = green ]; then
         sha=$(gh pr view "$pr" -R "viptv-org/$repo" --json headRefOid --jq .headRefOid 2>/dev/null) || sha=
         runs=

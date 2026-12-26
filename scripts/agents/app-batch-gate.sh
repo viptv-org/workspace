@@ -13,21 +13,27 @@
 # update feed (publish-desktop-update.sh). Red -> main is untouched.
 #
 # When every other check of the commit is green and its iOS simulator run never
-# got a macOS runner, the APK build and those dev builds go first, and the gate
-# then keeps waiting for iOS within the same GATE_CI_WAIT. The good/ tag and
-# main still need app checks green on that commit: iOS red after the dev builds
-# went out is RED, names where they stay, and the next gate covers the fix; a
-# commit whose dev builds went out this way never falls back to the local suite.
-# An iOS run that started, failed or was cancelled gets no early dev build.
-# While the iOS run still has no runner, a newer edge commit that contains this one
-# takes over as soon as its own other checks are green: its dev builds go out, the
-# gate goes on with it, and the merge trains it covers start no gate of their own
-# (lib/gate-ci.sh, lib/gate-run.sh). A newer commit that is red or unfinished
-# doesn't end the wait, and an iOS run that has a runner is never given up.
+# got a macOS runner, was cancelled before it ran a step, or failed before its
+# "Build iOS simulator app" step, that run says nothing about the commit: the gate
+# re-queues it (twice at most, lib/gate-ci.sh), the APK build and those dev builds
+# go first, and the gate keeps waiting for iOS within the same GATE_CI_WAIT. After
+# the re-queues it ends as no verdict and names the job. A failure at or after the
+# build step is RED at once. The good/ tag and main still need app checks green on
+# that commit: iOS red after the dev builds went out is RED, names where they
+# stay, and the next gate covers the fix; a commit whose dev builds went out this
+# way never falls back to the local suite. An iOS run that started and then failed
+# or was cancelled on its runner gets no early dev build.
+# While the iOS run says nothing about the commit, a newer edge commit that
+# contains this one takes over as soon as its own other checks are green: its dev
+# builds go out, the gate goes on with it, and the merge trains it covers start no
+# gate of their own (lib/gate-ci.sh, lib/gate-run.sh). A newer commit that is red
+# or unfinished doesn't end the wait, and an iOS run that has a runner is never
+# given up.
 # App checks that failed only for want of an iOS result are green once iOS passed.
-# Until then the gate waits, re-queues the iOS run when GitHub had no runner for
-# it, and ends without a verdict when the time is up: exit 5 with what is missing.
-# iOS or any other job that ran and failed is RED.
+# Until then the gate waits, re-queues a run that says nothing about the commit,
+# and ends without a verdict when the time is up: exit 5 with what is missing.
+# iOS that failed at or after its build step, or any other job that ran and
+# failed, is RED.
 # GATE_EARLY_DEV_BUILD=0 turns the early dev build off. No target gets the same
 # commit twice, nor an older commit over a newer one (lib/dev-builds.sh).
 #
@@ -61,6 +67,7 @@ apk_dir=$state/apk
 split_dir=$apk_dir/splits
 DEV_BUILDS_STATE=$state
 GATE_CI_SCARCE="iOS simulator" GATE_CI_SCARCE_JOB="wait for the iOS simulator run" GATE_CI_SEEN=
+GATE_CI_SCARCE_STEP="Build iOS simulator app"
 [ "${GATE_EARLY_DEV_BUILD:-1}" != 0 ] || GATE_CI_SEEN=all
 gate_lock app || exit
 export VIPTV_HEAVY_PRIORITY=1
@@ -189,13 +196,16 @@ fi
 running="still running on CI"
 [ "$GATE_CI_SCARCE_STATE" != unreadable ] || running="unknown, GitHub did not answer"
 rerun="gh run rerun $GATE_CI_SCARCE_RUN -R viptv-org/app, then rerun the gate"
-case $GATE_CI_SCARCE_STATE in
+ios_state=${GATE_CI_SCARCE_LEFT:-$GATE_CI_SCARCE_STATE}
+case $ios_state in
     running) why="iOS is still running on a Mac"; rerun="rerun the gate once it finishes" ;;
-    evicted) why="iOS was cancelled before it got a macOS runner" ;;
+    unstarted) why="iOS was cancelled before it ran a step" ;;
+    setup) why="iOS failed before its build step" ;;
     cancelled) why="iOS was cancelled after it had started on a Mac" ;;
     none) why="this commit has no iOS run"; rerun="a newer $branch commit gets its own, then rerun the gate" ;;
     *) why="iOS still waits for a macOS runner"; rerun="rerun the gate later" ;;
 esac
+[ -z "$GATE_CI_SCARCE_LINK" ] || why="$why (${GATE_CI_SCARCE_LINK})"
 ios=
 [ "$GATE_CI_SCARCE_STATE" != success ] || ios=", iOS passed in run $GATE_CI_SCARCE_RUN"
 case $GATE_CI in

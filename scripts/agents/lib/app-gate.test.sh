@@ -149,7 +149,7 @@ case $1 in
     grep -v '^apk' "$PUT_OUT" > "$PUT_OUT.x"; mv "$PUT_OUT.x" "$PUT_OUT"
     went_out "$c1" "$c1" tv android-feed desktop-feed web
 
-    for ios in queued behind lost requeued evicted; do
+    for ios in queued behind lost requeued evicted withdrawn setup; do
         scene "iOS without a runner ($ios), later green: dev builds first, main after iOS, nothing twice"
         fake_checks "$c1" 10 ios-left "$ios"
         at 4 fake_checks "$c1" 10 ios-left running
@@ -160,7 +160,7 @@ case $1 in
     done
     ;;
 2)
-    for ios in running red red-requeued withdrawn stopped none; do
+    for ios in running red red-requeued stopped none; do
         scene "iOS $ios: nothing goes out"
         fake_checks "$c1" 10 ios-left "$ios"
         GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; tagged 0; went_out "$c1" "$c0"
@@ -246,7 +246,6 @@ case $1 in
         GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; tagged 0; went_out "$c1" "$c0"; says "$text"
         grep -qE '^(RED|GREEN)' "$tmp/out" && fail "a commit without an iOS result got a verdict"
     done <<SCENES
-withdrawn|no verdict yet, iOS was cancelled before it got a macOS runner .*$ios_rerun
 running|no verdict yet, iOS is still running on a Mac .*main untouched: rerun the gate once it finishes
 stopped|no verdict yet, iOS was cancelled after it had started on a Mac .*$ios_rerun
 none|no verdict yet, this commit has no iOS run .*a newer edge commit gets its own
@@ -265,7 +264,32 @@ SCENES
     at 4 fake_checks "$c1" 10 no-ios running
     at 7 fake_checks "$c1" 10 no-ios green
     GATE_CI_WAIT=30 gate; exits 0; main_at "$c1"; tagged 1; went_out "$c1" "$c0" $all
-    says 're-queued iOS simulator run 11'
+    says 're-queued iOS simulator run 11, it never got a runner'
+
+    scene "iOS was cancelled before it ran a step: no verdict, re-queued, main after iOS"
+    fake_checks "$c1" 10 no-ios withdrawn
+    at 4 fake_checks "$c1" 10 no-ios requeued
+    at 7 fake_checks "$c1" 10 no-ios green
+    GATE_CI_WAIT=30 gate; exits 0; main_at "$c1"; tagged 1; went_out "$c1" "$c0" $all
+    says 're-queued iOS simulator run 11, it was cancelled before it ran a step'
+    grep -qE '^(RED)' "$tmp/out" && fail "a run cancelled before it ran a step was called RED"
+
+    scene "iOS failed at its checkout: no verdict, re-queued, main after iOS"
+    fake_checks "$c1" 10 no-ios setup
+    at 4 fake_checks "$c1" 10 no-ios requeued
+    at 7 fake_checks "$c1" 10 no-ios green
+    GATE_CI_WAIT=30 gate; exits 0; main_at "$c1"; tagged 1; went_out "$c1" "$c0" $all
+    says 're-queued iOS simulator run 11, it failed before its build step'
+    grep -qE '^(RED)' "$tmp/out" && fail "a job that failed at its checkout was called RED"
+
+    for ios in setup-again lost-again withdrawn-again; do
+        scene "iOS $ios after two re-queues: no verdict with the job's link"
+        fake_checks "$c1" 10 no-ios "$ios"
+        GATE_CI_WAIT=0 gate; exits 5; main_at "$c0"; tagged 0; went_out "$c1" "$c0"
+        says "no verdict yet, .* [(]https://ci/jobs/1103[)] .*main untouched"
+        grep -qE '^(RED|GREEN)' "$tmp/out" && fail "a commit past its re-queues got a verdict"
+        [ ! -e "$FAKE_GITHUB/reruns" ] || fail "a run past its two re-queues was re-queued again"
+    done
 
     for ios in red red-requeued overran; do
         scene "app checks lack the iOS result, iOS $ios: RED"
