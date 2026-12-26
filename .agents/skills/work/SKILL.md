@@ -200,14 +200,14 @@ sooner:
   the dev instance itself (`scripts/agents/dev-gateway.sh release`): it
   rebuilds the dev gateway when playback-gateway `main` is ahead, runs the
   backend's gateway contract test against it on rootless podman, and only then
-  backs up the dev database and rebuilds and restarts the dev backend. The update
-  builds whatever backend `main` is by then, so a commit it moved to is tested
-  again and, when that fails, the tested commit is put back; the last line names
-  the deployed commit. Check its health afterwards. `exit 6` (`DEV HELD`) means `main` is promoted but the dev
-  instance was not updated: its `DRIFT` line names the gateway mismatch, so
-  fix the gateway or backend before rerunning `dev-gateway.sh release <backend
-  clone>`, which refuses a clone behind `origin/main` and prints the command
-  that fast-forwards it. Only promoted green builds reach devices, except the
+  backs up the dev database and builds and restarts the dev backend from the
+  checkout the test ran in: the commit that goes out is the one that passed. The
+  last line names the deployed commit; a backend `main` that moved on meanwhile
+  is named and the next gate brings it. Check its health afterwards. `exit 6`
+  (`DEV HELD`) means `main` is promoted but the dev instance was not updated: its
+  `DRIFT` line names the gateway mismatch, so fix the gateway or backend before
+  rerunning `dev-gateway.sh release <backend clone>`, which refuses a clone
+  behind `origin/main` and prints the command that fast-forwards it. Only promoted green builds reach devices, except the
   early `app` dev builds above;
 - **red**: find the culprit PR from the compile error or failing test and
   send the gate's failure output (the failing test, its assertion and stack,
