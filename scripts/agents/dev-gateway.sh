@@ -11,8 +11,13 @@
 #                                       revision, and passes the backend's
 #                                       isolated gateway contract test, run on
 #                                       the dev images' builder (rootless podman)
-#   dev-gateway.sh release <backend-dir>  sync, check, then update the dev backend;
-#                                       refuses a <backend-dir> behind origin/main
+#   dev-gateway.sh release <backend-dir>  sync, then update the dev backend when
+#                                       the rolled-out gateway contains the
+#                                       backend's pinned gateway revision and
+#                                       passes that contract test; a main that
+#                                       moved on during the build is reported and
+#                                       waits for the next sync or gate; refuses a
+#                                       <backend-dir> behind origin/main
 #
 # Exit: 0 ok, 1 build or check failed, 2 setup problem.
 # GATE_DRY_RUN=1 fetches and compares but never moves the clone, builds, rolls
@@ -74,11 +79,18 @@ cmd_sync() {
 }
 
 cmd_check() {
-    local backend=${1:?usage: dev-gateway.sh check <backend-dir>} have want pinned image shim code
+    local backend=${1:?usage: dev-gateway.sh check <backend-dir>} have want
     have=$(deployed)
     [ -n "$have" ] || { echo "DRIFT: deployed gateway revision unknown ($state/REVISION); run dev-gateway.sh sync"; return 1; }
     want=$(fetch_main) || return 2
     [ "$have" = "$want" ] || { echo "DRIFT: dev gateway runs ${have:0:7}, playback-gateway main is ${want:0:7}"; return 1; }
+    compatible "$backend"
+}
+
+compatible() {
+    local backend=$1 have pinned image shim code
+    have=$(deployed)
+    [ -n "$have" ] || { echo "DRIFT: deployed gateway revision unknown ($state/REVISION); run dev-gateway.sh sync"; return 1; }
     pinned=$(jq -r '."playback-gateway".revision // empty' "$backend/server/shared/NATIVE_CONTRACTS.json" 2>/dev/null)
     [ -n "$pinned" ] || { echo "gateway check: no playback-gateway pin in $backend/server/shared/NATIVE_CONTRACTS.json" >&2; return 2; }
     git -C "$checkout" merge-base --is-ancestor "$pinned" "$have" 2>/dev/null ||
@@ -86,7 +98,7 @@ cmd_check() {
     [ -f "$backend/scripts/check-gateway-container.sh" ] ||
         { echo "gateway check: $backend has no scripts/check-gateway-container.sh" >&2; return 2; }
     if [ -n "$dry" ]; then
-        echo "dry run: gateway ${have:0:7} matches main and the backend pin; would run the backend's gateway contract test against the deployed image"
+        echo "dry run: gateway ${have:0:7} contains the backend's pinned gateway ${pinned:0:7}; would run the backend's gateway contract test against the deployed image"
         return 0
     fi
     image=$("${k8s[@]}" gateway-image)
@@ -111,10 +123,18 @@ backend_current() {
 }
 
 cmd_release() {
-    local backend=${1:?usage: dev-gateway.sh release <backend-dir>} update
+    local backend=${1:?usage: dev-gateway.sh release <backend-dir>} update have want
     backend_current "$backend" || return
     cmd_sync || return
-    cmd_check "$backend" || { echo "dev backend not updated: it would talk to an incompatible gateway"; return 1; }
+    compatible "$backend" || { echo "dev backend not updated: it would talk to an incompatible gateway"; return 1; }
+    if [ -z "$dry" ]; then
+        have=$(deployed)
+        if ! want=$(fetch_main); then
+            echo "gateway: main may have moved on during the build; cannot tell"
+        elif [ "$have" != "$want" ]; then
+            echo "gateway main moved on to ${want:0:7} during the build; the next sync or gate rolls it out"
+        fi
+    fi
     read -ra update <<<"${DEV_BACKEND_UPDATE:-$ORG_ROOT/.kmp-dev/kmp.sh update backend}"
     [ -x "${update[0]}" ] || { echo "dev backend: no ${update[0]}; skipped"; return 0; }
     [ -n "$dry" ] && { echo "dry run: would run ${update[*]}"; return 0; }
@@ -130,5 +150,5 @@ case "${1:-}" in
     sync) cmd_sync ;;
     check) cmd_check "${2:-}" ;;
     release) cmd_release "${2:-}" ;;
-    *) sed -n '2,26p' "$0"; exit 2 ;;
+    *) sed -n '2,31p' "$0"; exit 2 ;;
 esac

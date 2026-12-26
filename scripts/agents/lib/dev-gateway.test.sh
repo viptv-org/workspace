@@ -5,7 +5,9 @@
 # retries it on the next sync, and never moves anything in a dry run; check refuses a gateway behind main or behind the
 # backend's pin and runs the backend's contract test on the deployed image, on
 # podman by default; release refuses a backend clone behind origin/main and
-# updates the dev backend only after a passing check; and the backend
+# updates the dev backend only after a passing check, and does so when main moved
+# on during the build while the rolled-out gateway still fits the backend's pin
+# and contract test; and the backend
 # gate releases the dev instance after every promotion. What they build and test
 # goes first in heavy.sh.
 set -uo pipefail
@@ -36,7 +38,11 @@ cat > "$tmp/bin/k8s" <<'EOF'
 echo "k8s $*" >> "$FAKE_LOG"
 case "$1" in
     ready) [ "${FAKE_RUNNING:-1}" = 1 ] ;;
-    deploy-gateway) echo "deploy ${VIPTV_HEAVY_PRIORITY:-none}" >> "$FAKE_PRIORITY"; [ -z "${FAKE_BUILD_FAIL:-}" ] ;;
+    deploy-gateway)
+        echo "deploy ${VIPTV_HEAVY_PRIORITY:-none}" >> "$FAKE_PRIORITY"
+        [ -z "${FAKE_BUILD_FAIL:-}" ] || exit 1
+        [ -z "${FAKE_MOVES_MAIN:-}" ] || "$FAKE_MOVES_MAIN"
+        ;;
     gateway-image) echo sha256:0123456789abcdef0123 ;;
 esac
 EOF
@@ -73,6 +79,14 @@ echo updated >> "$tmp/update.log"
 timeout 10 "$script" sync >> "$tmp/update.log" 2>&1 || echo "nested sync failed" >> "$tmp/update.log"
 EOF
 chmod +x "$tmp/update"
+cat > "$tmp/move-main" <<EOF
+#!/usr/bin/env bash
+[ ! -e "$tmp/moved" ] || exit 0
+: > "$tmp/moved"
+git -c user.name=t -c user.email=t@example.invalid -C "$tmp/seed" commit -q --allow-empty -m "main moved on during the build" &&
+    git -C "$tmp/seed" push -q origin HEAD:main
+EOF
+chmod +x "$tmp/move-main"
 
 unset VIPTV_HEAVY_PRIORITY
 export FAKE_LOG=$tmp/docker.log FAKE_PRIORITY=$tmp/priority VIPTV_HEAVY_SLOT=test DEV_GATEWAY_CHECKOUT=$tmp/gateway DEV_GATEWAY_STATE=$state \
@@ -180,6 +194,36 @@ released=$(grep -A1 'promote.sh" backend' "$gate" | grep -c release_dev)
 [ "$promotes" -gt 0 ] && [ "$promotes" = "$released" ] ||
     fail "backend gate promotes $promotes times but releases the dev instance after $released"
 grep -A3 'GATE_DRY_RUN' "$gate" | grep -q 'dev-gateway.sh" release' || fail "the backend gate's dry run skips the dev release"
+
+echo "release when main moves on during the build:"
+rm -f "$tmp/update.log" "$tmp/moved"
+commit "built during a main that moves" > /dev/null
+FAKE_MOVES_MAIN=$tmp/move-main run release "$backend"
+moved=$(git -C "$tmp/seed" rev-parse HEAD)
+[ $code = 0 ] || fail "release while main moved on exited $code: $out"
+grep -q updated "$tmp/update.log" || fail "release held the dev backend back for a main that moved on: $out"
+[ "$(grep -c 'moved on' <<<"$out")" = 1 ] || fail "release did not say in one line that main moved on: $out"
+grep -qE "gateway main moved on to ${moved:0:7} during the build" <<<"$out" || fail "release did not name the main that moved on: $out"
+[ "$(cat "$state/REVISION")" = "$moved" ] || fail "the sync after the release did not roll out ${moved:0:7}: $(cat "$state/REVISION")"
+
+commit "main after the build" > /dev/null
+run check "$backend"
+[ $code = 1 ] && grep -q 'DRIFT.*main' <<<"$out" || fail "check hid a gateway behind main that moved on ($code): $out"
+run sync
+[ "$(cat "$state/REVISION")" = "$(git -C "$tmp/seed" rev-parse HEAD)" ] || fail "the next sync did not roll out the main that moved on"
+
+pin "$side"
+rm -f "$tmp/update.log" "$tmp/moved"
+commit "a main without the pin" > /dev/null
+FAKE_MOVES_MAIN=$tmp/move-main run release "$backend"
+[ $code = 1 ] && grep -q 'DRIFT.*pinned' <<<"$out" || fail "a build-time main that lacks the backend's pin passed ($code): $out"
+[ ! -e "$tmp/update.log" ] || fail "release updated the dev backend while main moved on without the pin"
+
+pin "$(git -C "$tmp/seed" rev-parse HEAD)"
+rm -f "$tmp/update.log" "$tmp/moved"
+FAKE_CONTRACT_FAIL=1 FAKE_MOVES_MAIN=$tmp/move-main run release "$backend"
+[ $code = 1 ] && grep -q 'DRIFT.*contract' <<<"$out" || fail "a failing contract test during a build passed ($code): $out"
+[ ! -e "$tmp/update.log" ] || fail "release updated the dev backend after a failing contract test"
 
 [ "$failures" = 0 ] || exit 1
 echo "dev-gateway: ok"
