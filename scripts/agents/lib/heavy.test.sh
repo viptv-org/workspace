@@ -296,6 +296,12 @@ grep -q 'attempt 2' <<< "$out" || fail "$scene: the retry's output was lost: $ou
 grep -q 'retried once' <<< "$out" || fail "$scene: no retry message: $out"
 grep -rq 'Timeout waiting to lock' "$tmp" || fail "$scene: the timed-out attempt's log was not kept"
 rm -f "$ATTEMPTS"
+VIPTV_GRADLE_LOCK_RETRY=1 env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp \
+    timeout 10 "$heavy" "$tmp/gradlew" > /dev/null 2>"$tmp/err"
+rc=$?
+[ "$rc" = 1 ] || fail "$scene: a marked run exited $rc, expected 1"
+[ "$(cat "$ATTEMPTS")" = 1 ] || fail "$scene: a marked run was wrapped again"
+rm -f "$ATTEMPTS"
 cat > "$tmp/gradlew" <<'GRADLE'
 #!/usr/bin/env bash
 echo "source error" >&2
