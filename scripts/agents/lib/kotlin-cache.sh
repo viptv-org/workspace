@@ -19,8 +19,9 @@
 # A retry costs a full rebuild (2m02s for a desktop compile, against 1m14s
 # incremental), so it only happens when the first build failed. Both attempts
 # write through the log path a gate greps afterwards: a retry moves the first log
-# to <log>-cache-fault.log, <log>-lock-timeout.log or <log>-lint-crash.log and
-# prints why it retried, and a run that never faults leaves only <log>.
+# to <log>-cache-fault.log, <log>-lock-timeout.log, <log>-lint-crash.log or
+# <log>-stopped-from-outside.log and prints why it retried, and a run that never
+# faults leaves only <log>.
 #
 # Agent runs (scripts/agents/heavy.sh and app tools/dev-build.sh) use
 # agent_gradle for the same single retry: Gradle's local build cache is locked
@@ -128,6 +129,7 @@ agent_gradle() {
         VIPTV_GRADLE_LOCK_RETRY=1 "$@" > "$dir/out" 2> "$dir/err" <&0 &
         cmd_pid=$!
         [ "$had_m" = 1 ] || set +m
+        if [ -n "$sig" ]; then kill -s "$sig" -- "-$cmd_pid" 2>/dev/null || true; fi
         while :; do
             if wait "$cmd_pid"; then code=0; else code=$?; fi
             if [ "$code" -gt 128 ] && alive "$cmd_pid"; then continue; fi
