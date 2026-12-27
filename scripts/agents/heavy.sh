@@ -20,6 +20,16 @@
 # it and JVMs get java.io.tmpdir there, which ignores TMPDIR.
 # The command gets VIPTV_PLAYBACK_GATEWAY=<org root>/playback-gateway when that
 # clone exists: app builds need it and can't find it from a fast-disk worktree.
+# The command runs through lib/kotlin-cache.sh's agent_gradle, so a run that
+# failed only on "Timeout waiting to lock" is retried once with the first log
+# kept as <mktemp log>-lock-timeout.log. agent_gradle keeps stdout and stderr
+# apart on the way out, logs both, passes TERM/INT/HUP on to the command's
+# process group, and returns after a background process still holding the pipe
+# (it stops the log tail a second after the command exits). The command is
+# started through setpriv --pdeathsig TERM when setpriv is available, so a KILL
+# of heavy.sh still ends it instead of leaving it with the slot. When an outer
+# wrapper (a gate, or a nested heavy.sh) set VIPTV_GRADLE_LOCK_RETRY, the command
+# is exec'd directly and that wrapper keeps the single retry and the signals.
 # --status prints the slots and the waiting line without taking a slot; --help
 # prints the usage.
 # Usage: scripts/agents/heavy.sh ./gradlew --max-workers=1 :composeApp:desktopTest
@@ -27,6 +37,7 @@ set -u
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
 . "$here/lib/worktree-disk.sh"
+. "$here/lib/kotlin-cache.sh"
 dir=${VIPTV_HEAVY_LOCK_DIR:-/tmp}
 log=${VIPTV_HEAVY_LOG:-/tmp/viptv-heavy.log}
 usage() { echo "usage: $0 --status | --help | <command> [args...]"; }
@@ -208,7 +219,18 @@ while :; do
             printf '%s\n%s\n%s\n%s\n' "$$" "$(date +%s)" "$PWD" "$cmdline" > "$lock.holder" 2>/dev/null || true
             printf '%s slot=%s waited=%ss %s%s %s\n' "$(date -u +%FT%TZ)" "$i" "$((SECONDS - start))" "$priority" "$PWD" "$cmdline" >> "$log" 2>/dev/null
             export VIPTV_HEAVY_SLOT=$lock
-            exec "$@"   # the command inherits fd 9 and holds the slot until it exits
+            [ -z "${VIPTV_GRADLE_LOCK_RETRY:-}" ] || exec "$@"
+            agent_log=$(mktemp "${TMPDIR:-/tmp}/viptv-agent-gradle-XXXXXX.log")
+            code=0
+            if command -v setpriv >/dev/null 2>&1; then
+                agent_gradle "$agent_log" setpriv --pdeathsig TERM "$@" || code=$?
+            else
+                agent_gradle "$agent_log" "$@" || code=$?
+            fi
+            if [ ! -e "${agent_log%.log}-lock-timeout.log" ]; then
+                rm -f "$agent_log"
+            fi
+            exit "$code"   # the command inherits fd 9 and holds the slot until it exits
         fi
         exec 9>&-
     done

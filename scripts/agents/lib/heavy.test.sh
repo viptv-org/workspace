@@ -7,8 +7,11 @@
 # waiting callers without taking a slot or writing to the log, a plain flock
 # holder is unknown, --help prints usage and bad options are refused, the shared
 # cargo target touches a worktree's sources only when it switches to that
-# worktree, and a configured fast disk gives the command TMPDIR and JVMs
-# java.io.tmpdir there. A playback-gateway clone in the org root reaches the
+# worktree, a configured fast disk gives the command TMPDIR and JVMs
+# java.io.tmpdir there, a Gradle lock timeout is retried once through the shared
+# helper while a source error is not, stdout and stderr stay apart, a signal to
+# heavy.sh reaches the command and frees the slot, and a background process does
+# not hold heavy.sh. A playback-gateway clone in the org root reaches the
 # command as VIPTV_PLAYBACK_GATEWAY.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -272,10 +275,159 @@ if java=$(command -v java); then
     [ "$seen" = "$fast/tmp" ] || fail "a JVM under heavy.sh saw java.io.tmpdir '$seen'"
 fi
 
+scene "a Gradle lock timeout is retried once through the shared helper" 1
+cat > "$tmp/gradlew" <<'GRADLE'
+#!/usr/bin/env bash
+attempts=$(( $(cat "$ATTEMPTS" 2>/dev/null || echo 0) + 1 ))
+echo "$attempts" > "$ATTEMPTS"
+echo "attempt $attempts"
+[ "$attempts" != 1 ] || {
+    echo "> Timeout waiting to lock Build cache (/home/me/.gradle/caches/build-cache-1). It is currently in use by another process."
+    exit 1
+}
+GRADLE
+chmod +x "$tmp/gradlew"
+export ATTEMPTS=$tmp/attempts
+rm -f "$ATTEMPTS"
+out=$(env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp timeout 10 "$heavy" "$tmp/gradlew" 2>"$tmp/err")
+rc=$?
+[ "$rc" = 0 ] || fail "$scene: exit $rc: $(cat "$tmp/err")"
+[ "$(cat "$ATTEMPTS")" = 2 ] || fail "$scene: ran $(cat "$ATTEMPTS") time(s), expected 2"
+grep -q 'attempt 1' <<< "$out" || fail "$scene: the first attempt's output was lost: $out"
+grep -q 'attempt 2' <<< "$out" || fail "$scene: the retry's output was lost: $out"
+grep -q 'retried once' <<< "$out" || fail "$scene: no retry message: $out"
+grep -rq 'Timeout waiting to lock' "$tmp" || fail "$scene: the timed-out attempt's log was not kept"
+rm -f "$ATTEMPTS"
+VIPTV_GRADLE_LOCK_RETRY=1 env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp \
+    timeout 10 "$heavy" "$tmp/gradlew" > /dev/null 2>"$tmp/err"
+rc=$?
+[ "$rc" = 1 ] || fail "$scene: a marked run exited $rc, expected 1"
+[ "$(cat "$ATTEMPTS")" = 1 ] || fail "$scene: a marked run was wrapped again"
+rm -f "$ATTEMPTS"
+cat > "$tmp/gradlew" <<'GRADLE'
+#!/usr/bin/env bash
+echo "source error" >&2
+echo "e: file:///src/Broken.kt:1:1 unresolved reference: nope"
+exit 1
+GRADLE
+chmod +x "$tmp/gradlew"
+env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp timeout 10 "$heavy" "$tmp/gradlew" > /dev/null 2>"$tmp/err"
+rc=$?
+[ "$rc" = 1 ] || fail "$scene: a source error exited $rc, expected 1"
+grep -q 'retried once' "$tmp/err" && fail "$scene: a source error was retried"
+
+scene "a signal exit code reaches the caller once" 1
+cat > "$tmp/term" <<'SH'
+#!/usr/bin/env bash
+attempts=$(( $(cat "$ATTEMPTS" 2>/dev/null || echo 0) + 1 ))
+echo "$attempts" > "$ATTEMPTS"
+kill -TERM $$
+SH
+chmod +x "$tmp/term"
+for marker in '' 1; do
+    rm -f "$ATTEMPTS"
+    ( VIPTV_GRADLE_LOCK_RETRY=$marker env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp \
+        timeout 10 "$heavy" "$tmp/term" > /dev/null 2>"$tmp/err" ) 2>/dev/null
+    rc=$?
+    [ "$rc" = 143 ] || fail "$scene: marker '$marker' exited $rc, expected 143"
+    [ "$(cat "$ATTEMPTS")" = 1 ] || fail "$scene: marker '$marker' ran the command $(cat "$ATTEMPTS") time(s), expected 1"
+done
+
+scene "stdout and stderr stay apart on the way out" 1
+cat > "$tmp/both" <<'SH'
+#!/usr/bin/env bash
+echo "on stdout"
+echo "on stderr" >&2
+SH
+chmod +x "$tmp/both"
+out=$(env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp "$heavy" "$tmp/both" 2>"$tmp/err")
+rc=$?
+[ "$rc" = 0 ] || fail "$scene: exit $rc"
+[ "$out" = "on stdout" ] || fail "$scene: stdout was '$out'"
+[ "$(cat "$tmp/err")" = "on stderr" ] || fail "$scene: stderr was '$(cat "$tmp/err")'"
+env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp "$heavy" "$tmp/both" > "$tmp/out" 2>"$tmp/err"
+[ "$(cat "$tmp/out")" = "on stdout" ] || fail "$scene: stdout redirection got '$(cat "$tmp/out")'"
+[ "$(cat "$tmp/err")" = "on stderr" ] || fail "$scene: stderr redirection got '$(cat "$tmp/err")'"
+
+scene "a signal to heavy.sh reaches the command and frees the slot" 1
+cat > "$tmp/long" <<'SH'
+#!/usr/bin/env bash
+echo $$ > "$LONG_PID"
+sleep 60 &
+echo $! > "$SLEEP_PID"
+wait
+SH
+chmod +x "$tmp/long"
+export LONG_PID=$tmp/long.pid SLEEP_PID=$tmp/sleep.pid
+rm -f "$LONG_PID" "$SLEEP_PID"
+env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp "$heavy" "$tmp/long" > /dev/null 2>"$tmp/err" &
+hp=$!
+until_true test -s "$LONG_PID" || fail "$scene: the command did not start"
+child=$(cat "$LONG_PID" 2>/dev/null)
+sleeper=$(cat "$SLEEP_PID" 2>/dev/null)
+kill -TERM "$hp"
+wait "$hp"
+rc=$?
+[ "$rc" = 143 ] || fail "$scene: heavy exited $rc, expected 143"
+for i in $(seq 50); do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
+kill -0 "$child" 2>/dev/null && fail "$scene: the command survived the signal"
+kill -0 "$sleeper" 2>/dev/null && fail "$scene: the command's child survived the signal"
+flock -n "$tmp/viptv-heavy-build.lock" true || fail "$scene: the slot is still held"
+
+scene "a background process does not hold heavy.sh" 1
+cat > "$tmp/bg" <<'SH'
+#!/usr/bin/env bash
+sleep 60 &
+echo $! > "$BGPID"
+echo started
+SH
+chmod +x "$tmp/bg"
+export BGPID=$tmp/bg.pid
+rm -f "$BGPID"
+start=$SECONDS
+env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp timeout 15 "$heavy" "$tmp/bg" > "$tmp/out" 2>"$tmp/err"
+rc=$?
+elapsed=$((SECONDS - start))
+[ "$rc" = 0 ] || fail "$scene: exit $rc: $(cat "$tmp/err")"
+[ "$elapsed" -lt 5 ] || fail "$scene: heavy waited $elapsed s for the background process"
+[ "$(cat "$tmp/out")" = started ] || fail "$scene: output was '$(cat "$tmp/out")'"
+sleep 0.2
+bg=$(cat "$BGPID" 2>/dev/null)
+kill -0 "$bg" 2>/dev/null || fail "$scene: the background process did not start"
+kill "$bg" 2>/dev/null
+for i in $(seq 50); do flock -n "$tmp/viptv-heavy-build.lock" true 2>/dev/null && break; sleep 0.1; done
+flock -n "$tmp/viptv-heavy-build.lock" true || fail "$scene: the slot is still held"
+
+scene "a KILLed heavy.sh takes its command and frees the slot" 1
+if command -v setpriv >/dev/null 2>&1; then
+    cat > "$tmp/exec-long" <<'SH'
+#!/usr/bin/env bash
+echo $$ > "$CHILD_PID"
+exec sleep 60
+SH
+    chmod +x "$tmp/exec-long"
+    export CHILD_PID=$tmp/child.pid
+    rm -f "$CHILD_PID"
+    env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp "$heavy" "$tmp/exec-long" > /dev/null 2>"$tmp/err" &
+    hp=$!
+    until_true test -s "$CHILD_PID" || fail "$scene: the command did not start"
+    child=$(cat "$CHILD_PID" 2>/dev/null)
+    kill -KILL "$hp"
+    wait "$hp"
+    rc=$?
+    [ "$rc" = 137 ] || fail "$scene: heavy exited $rc, expected 137"
+    for i in $(seq 50); do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$child" 2>/dev/null && fail "$scene: the command survived the killed wrapper"
+    for i in $(seq 50); do flock -n "$tmp/viptv-heavy-build.lock" true 2>/dev/null && break; sleep 0.1; done
+    flock -n "$tmp/viptv-heavy-build.lock" true || fail "$scene: the slot is still held"
+else
+    echo "  (setpriv is not available; skipped)"
+fi
+
 org=$tmp/org
 mkdir -p "$org/scripts/agents/lib"
 cp "$heavy" "$org/scripts/agents/"
-cp "$here/root.sh" "$here/worktree-disk.sh" "$org/scripts/agents/lib/"
+cp "$here/root.sh" "$here/worktree-disk.sh" "$here/kotlin-cache.sh" "$org/scripts/agents/lib/"
 gateway() { (cd "$tmp" && env -u VIPTV_PLAYBACK_GATEWAY "$@" "$org/scripts/agents/heavy.sh" bash -c 'echo "${VIPTV_PLAYBACK_GATEWAY-unset}"'); }
 seen=$(gateway)
 [ "$seen" = unset ] || fail "without a gateway clone the command got '$seen'"

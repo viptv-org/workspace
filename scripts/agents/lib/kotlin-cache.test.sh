@@ -4,7 +4,9 @@
 # deleted and the retry's result is the gate's result, a real compile error is
 # reported once with its caches kept, other build output survives the clear, a
 # lost Gradle lock or a crash of Android lint itself is retried once with the
-# caches kept, and every gradle run a gate makes goes through gate_gradle.
+# caches kept, every gradle run a gate makes goes through gate_gradle, and an
+# agent run's lock timeout is retried once through agent_gradle while a source
+# error is not and a nested wrapper does not retry twice.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -68,6 +70,23 @@ case $FAKE_MODE in
         echo "> Timeout waiting to lock Build cache (/home/me/.gradle/caches/build-cache-1). It is currently in use by another process."
         echo "BUILD FAILED"
         exit 1 ;;
+    stopped|stopped-stuck|stopped-source|stopped-failure|stopped-int|stopped-kill)
+        case $FAKE_MODE in
+            stopped|stopped-int|stopped-kill) [ "$attempts" != 2 ] || { echo "BUILD SUCCESSFUL"; exit 0; } ;;
+        esac
+        [ "$FAKE_MODE" != stopped-source ] || echo "e: file:///src/commonMain/kotlin/Broken.kt:3:1 unresolved reference: nope"
+        [ "$FAKE_MODE" != stopped-failure ] || echo "FAILURE: Build failed with an exception."
+        case $FAKE_MODE in
+            stopped-int) kill -INT $$ ;;
+            stopped-kill) kill -KILL $$ ;;
+            *) kill -TERM $$ ;;
+        esac
+        exit 143 ;;
+    gate-stop)
+        echo "gate stopping"
+        kill -TERM "$PPID"
+        sleep 1
+        exit 143 ;;
     lint|lint-stuck|lint-source|lint-tests|lint-finding|lint-finding-crash)
         [ "$FAKE_MODE$attempts" != lint2 ] || { echo "BUILD SUCCESSFUL"; exit 0; }
         [ "$FAKE_MODE" != lint-source ] || echo "e: file:///src/commonMain/kotlin/Broken.kt:3:1 unresolved reference: nope"
@@ -174,6 +193,71 @@ for mode in lock-source lock-tests; do
 done
 echo "  retried once; a source error or a failing test beside it is not retried"
 
+echo "a client killed from outside is retried once when the log holds no failure:"
+for mode in stopped stopped-int stopped-kill; do
+    run_gate $mode
+    [ "$code" = 0 ] || fail "$mode still failed the gate: exit $code $(cat "$tmp/gate.out")"
+    [ "$(attempts)" = 2 ] || fail "$mode ran the build $(attempts) time(s), expected 2"
+    grep -q 'the build was stopped from outside; trying once more' "$tmp/gate.out" ||
+        fail "$mode did not say it was stopped from outside: $(cat "$tmp/gate.out")"
+    grep -q 'attempt 1' "$tmp/desktopTest-stopped-from-outside.log" ||
+        fail "$mode did not keep the stopped attempt's log"
+    grep -q 'BUILD SUCCESSFUL' "$tmp/desktopTest.log" || fail "$mode's retry is not the gate's log"
+done
+run_gate stopped-stuck
+[ "$code" = 143 ] || fail "a second stop exited $code, expected 143"
+[ "$(attempts)" = 2 ] || fail "a second stop ran the build $(attempts) time(s), expected 2"
+for mode in stopped-source stopped-failure; do
+    run_gate $mode
+    [ "$code" = 143 ] || fail "$mode exited $code, expected 143"
+    [ "$(attempts)" = 1 ] || fail "$mode ran the build $(attempts) time(s), expected 1"
+    [ ! -e "$tmp/desktopTest-stopped-from-outside.log" ] || fail "$mode kept a stop log"
+done
+echo "  retried once on 143/130/137; failure text or a second stop is the result"
+
+echo "a gate that is stopped itself does not start the build again:"
+rm -f "$tmp/attempts" "$tmp/gate.out" "$tmp/desktopTest"*.log
+( FAKE_MODE=gate-stop FAKE_ATTEMPTS=$tmp/attempts \
+    bash -c '. "$1/kotlin-cache.sh"; shift; gate_gradle "$@"' _ "$here" \
+    "$clone" "$tmp/desktopTest.log" "$tmp/gradlew" --max-workers=1 > "$tmp/gate.out" 2>&1 ) 2>/dev/null
+code=$?
+[ "$code" = 143 ] || fail "a stopped gate exited $code, expected 143"
+[ "$(attempts)" = 1 ] || fail "a stopped gate ran the build $(attempts) time(s), expected 1"
+grep -q 'stopped from outside' "$tmp/gate.out" && fail "a stopped gate said it retried: $(cat "$tmp/gate.out")"
+[ ! -e "$tmp/desktopTest-stopped-from-outside.log" ] || fail "a stopped gate kept a stop log"
+echo "  one attempt, then the gate's signal"
+
+echo "gate_gradle gives the shell its signal handling back after a build:"
+term_after() {  # term_after <mode> <signal>: gate_gradle, then signal the shell
+    rm -f "$tmp/attempts" "$tmp/trap.out" "$tmp/desktopTest"*.log
+    ( FAKE_MODE=$1 FAKE_ATTEMPTS=$tmp/attempts \
+        bash -c '. "$1/kotlin-cache.sh"; shift; gate_gradle "$@"; kill -s '"$2"' $$; echo still-alive' _ "$here" \
+        "$clone" "$tmp/desktopTest.log" "$tmp/gradlew" --max-workers=1 > "$tmp/trap.out" 2>&1 ) 2>/dev/null
+    code=$?
+}
+for sig in TERM INT HUP; do
+    case $sig in TERM) want=143 ;; INT) want=130 ;; HUP) want=129 ;; esac
+    for mode in ok source lock; do
+        term_after "$mode" "$sig"
+        [ "$code" = "$want" ] || fail "after a $mode build, $sig exited $code, expected $want"
+        grep -q 'still-alive' "$tmp/trap.out" && fail "after a $mode build, the shell survived $sig"
+    done
+done
+rm -f "$tmp/attempts" "$tmp/trap.out" "$tmp/desktopTest"*.log
+( FAKE_MODE=ok FAKE_ATTEMPTS=$tmp/attempts \
+    bash -c '. "$1/kotlin-cache.sh"; shift; trap "echo own-term; exit 7" TERM; gate_gradle "$@"; kill -TERM $$; echo still-alive' _ "$here" \
+    "$clone" "$tmp/desktopTest.log" "$tmp/gradlew" --max-workers=1 > "$tmp/trap.out" 2>&1 ) 2>/dev/null
+code=$?
+[ "$code" = 7 ] || fail "a gate's own TERM handler did not run: exit $code"
+grep -q 'own-term' "$tmp/trap.out" || fail "the gate's own TERM handler did not print"
+grep -q 'still-alive' "$tmp/trap.out" && fail "the shell survived after the gate's own handler"
+echo "  TERM/INT/HUP reach the gate again; its own handler runs"
+
+( bash -c '. "$1/kotlin-cache.sh"; gate_gradle /x "$1/green.log" true; kill -TERM $$; echo still-alive' _ "$tmp" ) > "$tmp/green.out" 2>/dev/null
+code=$?
+[ "$code" = 143 ] || fail "a green true build left TERM trapped: exit $code"
+grep -q 'still-alive' "$tmp/green.out" && fail "a green true build left the shell alive"
+
 echo "a crash of Android lint itself is retried once with the caches kept:"
 plant
 run_gate lint
@@ -205,6 +289,114 @@ red_at_once lint-source
 red_at_once lint-tests
 red_at_once lint-unrelated
 echo "  RED after one attempt"
+
+echo "an agent run retries a Gradle lock timeout once, streaming both attempts:"
+cat > "$tmp/agent-gradlew" <<'GRADLE'
+#!/usr/bin/env bash
+attempts=$(( $(cat "$FAKE_ATTEMPTS" 2>/dev/null || echo 0) + 1 ))
+echo "$attempts" > "$FAKE_ATTEMPTS"
+echo "attempt $attempts: $*"
+echo "stderr attempt $attempts" >&2
+case $FAKE_MODE in
+    lock)
+        [ "$attempts" != 1 ] || {
+            echo "> Timeout waiting to lock Build cache (/home/me/.gradle/caches/build-cache-1). It is currently in use by another process."
+            echo "BUILD FAILED"
+            exit 1
+        }
+        echo "BUILD SUCCESSFUL"; exit 0 ;;
+    lock-stuck)
+        echo "> Timeout waiting to lock Build cache (/home/me/.gradle/caches/build-cache-1). It is currently in use by another process."
+        echo "BUILD FAILED"; exit 1 ;;
+    source)
+        echo "e: file:///src/commonMain/kotlin/Broken.kt:3:1 unresolved reference: nope"
+        echo "BUILD FAILED"; exit 1 ;;
+    *) echo "BUILD SUCCESSFUL"; exit 0 ;;
+esac
+GRADLE
+chmod +x "$tmp/agent-gradlew"
+
+# run_agent <mode>: runs the lib's agent_gradle the way heavy.sh does, with the
+# fake gradle; leaves its exit code in $code and its attempts in agent-attempts.
+run_agent() {
+    rm -f "$tmp/agent-attempts" "$tmp/agent.log" "$tmp/agent-lock-timeout.log"
+    FAKE_MODE=$1 FAKE_ATTEMPTS=$tmp/agent-attempts \
+        bash -c '. "$1/kotlin-cache.sh"; shift; agent_gradle "$@"' _ "$here" \
+        "$tmp/agent.log" "$tmp/agent-gradlew" > "$tmp/agent.out" 2>&1
+    code=$?
+}
+agent_attempts() { cat "$tmp/agent-attempts" 2>/dev/null || echo 0; }
+
+run_agent lock
+[ "$code" = 0 ] || fail "a lock timeout still failed the agent run: exit $code $(cat "$tmp/agent.out")"
+[ "$(agent_attempts)" = 2 ] || fail "a lock timeout ran the build $(agent_attempts) time(s), expected 2"
+grep -q 'attempt 1' "$tmp/agent.out" || fail "the first attempt's output was not streamed: $(cat "$tmp/agent.out")"
+grep -q 'attempt 2' "$tmp/agent.out" || fail "the retry's output was not streamed"
+grep -q 'retried once' "$tmp/agent.out" || fail "the run did not say it retried: $(cat "$tmp/agent.out")"
+grep -q 'Timeout waiting to lock' "$tmp/agent-lock-timeout.log" || fail "the timed-out attempt's log was not kept"
+grep -q 'BUILD SUCCESSFUL' "$tmp/agent.log" || fail "the retry's log is not the agent's log"
+grep -q 'Timeout waiting to lock' "$tmp/agent.log" && fail "the agent's log still carries the timeout"
+echo "  attempts $(agent_attempts), retried and green"
+
+run_agent lock-stuck
+[ "$code" = 1 ] || fail "a lock that stays held exited $code, expected 1"
+[ "$(agent_attempts)" = 2 ] || fail "a lock that stays held ran the build $(agent_attempts) time(s), expected 2"
+grep -q 'Timeout waiting to lock' "$tmp/agent.log" || fail "the second timeout is not in the agent's log"
+echo "  attempts $(agent_attempts), RED"
+
+run_agent source
+[ "$code" = 1 ] || fail "a source error exited $code, expected 1"
+[ "$(agent_attempts)" = 1 ] || fail "a source error ran the build $(agent_attempts) time(s), expected 1"
+grep -q 'retried once' "$tmp/agent.out" && fail "a source error was retried: $(cat "$tmp/agent.out")"
+echo "  attempts $(agent_attempts), RED"
+
+echo "a nested agent wrapper does not retry the same run twice:"
+rm -f "$tmp/agent-attempts" "$tmp/nested.log"
+FAKE_MODE=lock FAKE_ATTEMPTS=$tmp/agent-attempts \
+    bash -c '. "$1/kotlin-cache.sh"; shift; agent_gradle "$@"' _ "$here" "$tmp/agent.log" \
+    bash -c '. "$1/kotlin-cache.sh"; shift; agent_gradle "$@"' _ "$here" "$tmp/nested.log" "$tmp/agent-gradlew" \
+    > "$tmp/agent.out" 2>&1
+code=$?
+[ "$code" = 0 ] || fail "the nested wrapper exited $code: $(cat "$tmp/agent.out")"
+[ "$(agent_attempts)" = 2 ] || fail "the nested wrapper ran the build $(agent_attempts) time(s), expected 2"
+echo "  attempts $(agent_attempts), one retry"
+
+echo "a run already inside the wrapper is not wrapped again:"
+rm -f "$tmp/agent-attempts" "$tmp/agent.log"
+VIPTV_GRADLE_LOCK_RETRY=1 FAKE_MODE=lock FAKE_ATTEMPTS=$tmp/agent-attempts \
+    bash -c '. "$1/kotlin-cache.sh"; shift; agent_gradle "$@"' _ "$here" \
+    "$tmp/agent.log" "$tmp/agent-gradlew" > "$tmp/agent.out" 2>&1
+code=$?
+[ "$code" = 1 ] || fail "a wrapped run exited $code, expected 1"
+[ "$(agent_attempts)" = 1 ] || fail "a wrapped run ran the build $(agent_attempts) time(s), expected 1"
+[ ! -e "$tmp/agent.log" ] || fail "a wrapped run wrote the outer log"
+echo "  attempts $(agent_attempts), the outer wrapper retries"
+
+echo "the agent wrapper keeps stdout and stderr apart and logs both:"
+rm -f "$tmp/agent-attempts" "$tmp/agent.log" "$tmp/agent.out" "$tmp/agent.err"
+FAKE_MODE=ok FAKE_ATTEMPTS=$tmp/agent-attempts \
+    bash -c '. "$1/kotlin-cache.sh"; shift; agent_gradle "$@"' _ "$here" \
+    "$tmp/agent.log" "$tmp/agent-gradlew" > "$tmp/agent.out" 2> "$tmp/agent.err"
+code=$?
+[ "$code" = 0 ] || fail "a clean run exited $code"
+grep -q '^attempt 1' "$tmp/agent.out" || fail "stdout did not reach stdout: $(cat "$tmp/agent.out")"
+grep -q '^stderr attempt 1' "$tmp/agent.err" || fail "stderr did not reach stderr: $(cat "$tmp/agent.err")"
+grep -q 'stderr' "$tmp/agent.out" && fail "stderr was mixed into stdout"
+grep -q '^attempt 1' "$tmp/agent.err" && fail "stdout was mixed into stderr"
+grep -q '^attempt 1' "$tmp/agent.log" || fail "stdout is missing from the log"
+grep -q '^stderr attempt 1' "$tmp/agent.log" || fail "stderr is missing from the log"
+echo "  separated on the way out, together in the log"
+
+echo "a gate's retry is not doubled by a nested agent wrapper:"
+rm -f "$tmp/agent-attempts" "$tmp/nested.log" "$tmp/gate.log"
+FAKE_MODE=lock FAKE_ATTEMPTS=$tmp/agent-attempts \
+    bash -c '. "$1/kotlin-cache.sh"; shift; gate_gradle "$@"' _ "$here" "$clone" "$tmp/gate.log" \
+    bash -c '. "$1/kotlin-cache.sh"; shift; agent_gradle "$@"' _ "$here" "$tmp/nested.log" "$tmp/agent-gradlew" \
+    > "$tmp/gate.out" 2>&1
+code=$?
+[ "$code" = 0 ] || fail "the nested gate run exited $code: $(cat "$tmp/gate.out")"
+[ "$(agent_attempts)" = 2 ] || fail "the nested gate run ran the build $(agent_attempts) time(s), expected 2"
+echo "  attempts $(agent_attempts), the gate retries once"
 
 logical_lines() {
     awk '
