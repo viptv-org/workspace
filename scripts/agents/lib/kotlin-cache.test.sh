@@ -70,6 +70,23 @@ case $FAKE_MODE in
         echo "> Timeout waiting to lock Build cache (/home/me/.gradle/caches/build-cache-1). It is currently in use by another process."
         echo "BUILD FAILED"
         exit 1 ;;
+    stopped|stopped-stuck|stopped-source|stopped-failure|stopped-int|stopped-kill)
+        case $FAKE_MODE in
+            stopped|stopped-int|stopped-kill) [ "$attempts" != 2 ] || { echo "BUILD SUCCESSFUL"; exit 0; } ;;
+        esac
+        [ "$FAKE_MODE" != stopped-source ] || echo "e: file:///src/commonMain/kotlin/Broken.kt:3:1 unresolved reference: nope"
+        [ "$FAKE_MODE" != stopped-failure ] || echo "FAILURE: Build failed with an exception."
+        case $FAKE_MODE in
+            stopped-int) kill -INT $$ ;;
+            stopped-kill) kill -KILL $$ ;;
+            *) kill -TERM $$ ;;
+        esac
+        exit 143 ;;
+    gate-stop)
+        echo "gate stopping"
+        kill -TERM "$PPID"
+        sleep 1
+        exit 143 ;;
     lint|lint-stuck|lint-source|lint-tests|lint-finding|lint-finding-crash)
         [ "$FAKE_MODE$attempts" != lint2 ] || { echo "BUILD SUCCESSFUL"; exit 0; }
         [ "$FAKE_MODE" != lint-source ] || echo "e: file:///src/commonMain/kotlin/Broken.kt:3:1 unresolved reference: nope"
@@ -175,6 +192,40 @@ for mode in lock-source lock-tests; do
     [ "$(attempts)" = 1 ] || fail "$mode ran the build $(attempts) time(s), expected 1"
 done
 echo "  retried once; a source error or a failing test beside it is not retried"
+
+echo "a client killed from outside is retried once when the log holds no failure:"
+for mode in stopped stopped-int stopped-kill; do
+    run_gate $mode
+    [ "$code" = 0 ] || fail "$mode still failed the gate: exit $code $(cat "$tmp/gate.out")"
+    [ "$(attempts)" = 2 ] || fail "$mode ran the build $(attempts) time(s), expected 2"
+    grep -q 'the build was stopped from outside; trying once more' "$tmp/gate.out" ||
+        fail "$mode did not say it was stopped from outside: $(cat "$tmp/gate.out")"
+    grep -q 'attempt 1' "$tmp/desktopTest-stopped-from-outside.log" ||
+        fail "$mode did not keep the stopped attempt's log"
+    grep -q 'BUILD SUCCESSFUL' "$tmp/desktopTest.log" || fail "$mode's retry is not the gate's log"
+done
+run_gate stopped-stuck
+[ "$code" = 143 ] || fail "a second stop exited $code, expected 143"
+[ "$(attempts)" = 2 ] || fail "a second stop ran the build $(attempts) time(s), expected 2"
+for mode in stopped-source stopped-failure; do
+    run_gate $mode
+    [ "$code" = 143 ] || fail "$mode exited $code, expected 143"
+    [ "$(attempts)" = 1 ] || fail "$mode ran the build $(attempts) time(s), expected 1"
+    [ ! -e "$tmp/desktopTest-stopped-from-outside.log" ] || fail "$mode kept a stop log"
+done
+echo "  retried once on 143/130/137; failure text or a second stop is the result"
+
+echo "a gate that is stopped itself does not start the build again:"
+rm -f "$tmp/attempts" "$tmp/gate.out" "$tmp/desktopTest"*.log
+FAKE_MODE=gate-stop FAKE_ATTEMPTS=$tmp/attempts \
+    bash -c '. "$1/kotlin-cache.sh"; shift; gate_gradle "$@"' _ "$here" \
+    "$clone" "$tmp/desktopTest.log" "$tmp/gradlew" --max-workers=1 > "$tmp/gate.out" 2>&1
+code=$?
+[ "$code" = 143 ] || fail "a stopped gate exited $code, expected 143"
+[ "$(attempts)" = 1 ] || fail "a stopped gate ran the build $(attempts) time(s), expected 1"
+grep -q 'stopped from outside' "$tmp/gate.out" && fail "a stopped gate said it retried: $(cat "$tmp/gate.out")"
+[ ! -e "$tmp/desktopTest-stopped-from-outside.log" ] || fail "a stopped gate kept a stop log"
+echo "  one attempt, then the gate's signal"
 
 echo "a crash of Android lint itself is retried once with the caches kept:"
 plant

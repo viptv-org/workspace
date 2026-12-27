@@ -9,7 +9,10 @@
 # Gradle lock another build held, or in which Android lint itself crashed, also
 # runs once more, with its caches kept. A source error, a failing test or a real
 # lint finding beside either is the build's result and is not retried. build_crash
-# is the list of what is retried. Source this file, then:
+# is the list of what is retried. A client killed from outside (exit 143, 137 or
+# 130 with no failure text in the log) is retried once too; the gate's own
+# stop signal (TERM, INT or HUP) cancels that retry so a stopping gate does not
+# start a build again. Source this file, then:
 #
 #   gate_gradle <clone> <log> <command...>
 #
@@ -59,6 +62,18 @@ build_crash() {
     fi
 }
 
+failure_text() {
+    local log=$1
+    real_failure "$log" && return 0
+    grep -qE '^(FAILURE: Build failed|BUILD FAILED|\* What went wrong:|> There were failing tests)' "$log" 2>/dev/null
+}
+
+client_stopped() {
+    local log=$1 code=$2
+    case $code in 130|137|143) ;; *) return 1 ;; esac
+    ! failure_text "$log"
+}
+
 lock_timeout_only() {
     grep -q 'Timeout waiting to lock' "$1" 2>/dev/null && ! real_failure "$1"
 }
@@ -93,12 +108,28 @@ clear_kotlin_caches() {
 }
 
 gate_gradle() {
-    local clone=$1 log=$2 code crash reason first cleared=
+    local clone=$1 log=$2 code crash reason first cleared= sig= old_term old_int old_hup
     shift 2
+    old_term=$(trap -p TERM)
+    old_int=$(trap -p INT)
+    old_hup=$(trap -p HUP)
+    trap 'sig=TERM' TERM
+    trap 'sig=INT' INT
+    trap 'sig=HUP' HUP
     VIPTV_GRADLE_LOCK_RETRY=1 "$@" > "$log" 2>&1
     code=$?
+    eval "$old_term"
+    eval "$old_int"
+    eval "$old_hup"
+    if [ -n "$sig" ]; then
+        kill -s "$sig" "$$" 2>/dev/null
+        return "$code"
+    fi
     [ $code = 0 ] && return 0
     read -r crash reason <<< "$(build_crash "$log")"
+    if [ -z "$crash" ] && client_stopped "$log" "$code"; then
+        crash=stopped-from-outside
+    fi
     [ -n "$crash" ] || return $code
     first=${log%.log}-$crash.log
     mv -f "$log" "$first"
@@ -106,6 +137,10 @@ gate_gradle() {
         clear_kotlin_caches "$clone"
         cleared="deleted $clone's build/kotlin caches and "
     fi
-    echo "gate: $reason (its log is $first); ${cleared}retried"
+    if [ "$crash" = stopped-from-outside ]; then
+        echo "gate: the build was stopped from outside; trying once more (its log is $first)"
+    else
+        echo "gate: $reason (its log is $first); ${cleared}retried"
+    fi
     VIPTV_GRADLE_LOCK_RETRY=1 "$@" > "$log" 2>&1
 }

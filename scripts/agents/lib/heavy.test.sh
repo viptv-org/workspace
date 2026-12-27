@@ -314,6 +314,23 @@ rc=$?
 [ "$rc" = 1 ] || fail "$scene: a source error exited $rc, expected 1"
 grep -q 'retried once' "$tmp/err" && fail "$scene: a source error was retried"
 
+scene "a signal exit code reaches the caller once" 1
+cat > "$tmp/term" <<'SH'
+#!/usr/bin/env bash
+attempts=$(( $(cat "$ATTEMPTS" 2>/dev/null || echo 0) + 1 ))
+echo "$attempts" > "$ATTEMPTS"
+kill -TERM $$
+SH
+chmod +x "$tmp/term"
+for marker in '' 1; do
+    rm -f "$ATTEMPTS"
+    VIPTV_GRADLE_LOCK_RETRY=$marker env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp \
+        timeout 10 "$heavy" "$tmp/term" > /dev/null 2>"$tmp/err"
+    rc=$?
+    [ "$rc" = 143 ] || fail "$scene: marker '$marker' exited $rc, expected 143"
+    [ "$(cat "$ATTEMPTS")" = 1 ] || fail "$scene: marker '$marker' ran the command $(cat "$ATTEMPTS") time(s), expected 1"
+done
+
 org=$tmp/org
 mkdir -p "$org/scripts/agents/lib"
 cp "$heavy" "$org/scripts/agents/"
