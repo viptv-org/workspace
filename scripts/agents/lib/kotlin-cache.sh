@@ -18,6 +18,24 @@
 # write through the log path a gate greps afterwards: a retry moves the first log
 # to <log>-cache-fault.log, <log>-lock-timeout.log or <log>-lint-crash.log and
 # prints why it retried, and a run that never faults leaves only <log>.
+#
+# Agent runs (scripts/agents/heavy.sh and app tools/dev-build.sh) use
+# agent_gradle for the same single retry: Gradle's local build cache is locked
+# for the whole read or write of an entry, and under many concurrent builds a
+# big entry on the shared disk can hold it past Gradle's fixed 60 s wait, which
+# fails the run with "Timeout waiting to lock". agent_gradle streams the run's
+# output through tee, and when the run failed only on that message it keeps the
+# first log as <log>-lock-timeout.log and runs the command once more. A source
+# error or failing test beside the message, or a second timeout, is the run's
+# result. A nested wrapper sees VIPTV_GRADLE_LOCK_RETRY and runs its command
+# without wrapping, so heavy.sh -> dev-build.sh retries the run once, not twice.
+# Source this file, then:
+#
+#   agent_gradle <log> <command...>
+#
+# gate_gradle sets VIPTV_GRADLE_LOCK_RETRY for its attempts too, so a gate that
+# runs heavy.sh keeps the gate's single retry rather than one per wrapper.
+#
 # The test is lib/kotlin-cache.test.sh.
 
 kotlin_cache_fault() {
@@ -41,6 +59,34 @@ build_crash() {
     fi
 }
 
+lock_timeout_only() {
+    grep -q 'Timeout waiting to lock' "$1" 2>/dev/null && ! real_failure "$1"
+}
+
+agent_gradle() {
+    local log=$1 code=0 first had_pipefail=0
+    shift
+    if [ -n "${VIPTV_GRADLE_LOCK_RETRY:-}" ]; then
+        "$@"
+        return
+    fi
+    shopt -qo pipefail && had_pipefail=1
+    set -o pipefail
+    VIPTV_GRADLE_LOCK_RETRY=1 "$@" 2>&1 | tee "$log" || code=${PIPESTATUS[0]}
+    [ "$had_pipefail" = 1 ] || set +o pipefail
+    [ "$code" = 0 ] && return 0
+    lock_timeout_only "$log" || return "$code"
+    first=${log%.log}-lock-timeout.log
+    [ "$first" != "$log" ] || first=$log.lock-timeout
+    mv -f "$log" "$first"
+    echo "gradle: another process held a Gradle lock past the wait (its log is $first); retried once"
+    code=0
+    set -o pipefail
+    VIPTV_GRADLE_LOCK_RETRY=1 "$@" 2>&1 | tee "$log" || code=${PIPESTATUS[0]}
+    [ "$had_pipefail" = 1 ] || set +o pipefail
+    return "$code"
+}
+
 clear_kotlin_caches() {
     [ -d "$1" ] || return 0
     find "$1" -mindepth 2 -maxdepth 3 -type d -path '*/build/kotlin' -exec rm -rf {} + 2>/dev/null
@@ -49,7 +95,7 @@ clear_kotlin_caches() {
 gate_gradle() {
     local clone=$1 log=$2 code crash reason first cleared=
     shift 2
-    "$@" > "$log" 2>&1
+    VIPTV_GRADLE_LOCK_RETRY=1 "$@" > "$log" 2>&1
     code=$?
     [ $code = 0 ] && return 0
     read -r crash reason <<< "$(build_crash "$log")"
@@ -61,5 +107,5 @@ gate_gradle() {
         cleared="deleted $clone's build/kotlin caches and "
     fi
     echo "gate: $reason (its log is $first); ${cleared}retried"
-    "$@" > "$log" 2>&1
+    VIPTV_GRADLE_LOCK_RETRY=1 "$@" > "$log" 2>&1
 }

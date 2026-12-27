@@ -7,9 +7,10 @@
 # waiting callers without taking a slot or writing to the log, a plain flock
 # holder is unknown, --help prints usage and bad options are refused, the shared
 # cargo target touches a worktree's sources only when it switches to that
-# worktree, and a configured fast disk gives the command TMPDIR and JVMs
-# java.io.tmpdir there. A playback-gateway clone in the org root reaches the
-# command as VIPTV_PLAYBACK_GATEWAY.
+# worktree, a configured fast disk gives the command TMPDIR and JVMs
+# java.io.tmpdir there, and a Gradle lock timeout is retried once through the
+# shared helper while a source error is not. A playback-gateway clone in the org
+# root reaches the command as VIPTV_PLAYBACK_GATEWAY.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 heavy=$here/../heavy.sh
@@ -272,10 +273,45 @@ if java=$(command -v java); then
     [ "$seen" = "$fast/tmp" ] || fail "a JVM under heavy.sh saw java.io.tmpdir '$seen'"
 fi
 
+scene "a Gradle lock timeout is retried once through the shared helper" 1
+cat > "$tmp/gradlew" <<'GRADLE'
+#!/usr/bin/env bash
+attempts=$(( $(cat "$ATTEMPTS" 2>/dev/null || echo 0) + 1 ))
+echo "$attempts" > "$ATTEMPTS"
+echo "attempt $attempts"
+[ "$attempts" != 1 ] || {
+    echo "> Timeout waiting to lock Build cache (/home/me/.gradle/caches/build-cache-1). It is currently in use by another process."
+    exit 1
+}
+GRADLE
+chmod +x "$tmp/gradlew"
+export ATTEMPTS=$tmp/attempts
+rm -f "$ATTEMPTS"
+out=$(env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp timeout 10 "$heavy" "$tmp/gradlew" 2>"$tmp/err")
+rc=$?
+[ "$rc" = 0 ] || fail "$scene: exit $rc: $(cat "$tmp/err")"
+[ "$(cat "$ATTEMPTS")" = 2 ] || fail "$scene: ran $(cat "$ATTEMPTS") time(s), expected 2"
+grep -q 'attempt 1' <<< "$out" || fail "$scene: the first attempt's output was lost: $out"
+grep -q 'attempt 2' <<< "$out" || fail "$scene: the retry's output was lost: $out"
+grep -q 'retried once' <<< "$out" || fail "$scene: no retry message: $out"
+grep -rq 'Timeout waiting to lock' "$tmp" || fail "$scene: the timed-out attempt's log was not kept"
+rm -f "$ATTEMPTS"
+cat > "$tmp/gradlew" <<'GRADLE'
+#!/usr/bin/env bash
+echo "source error" >&2
+echo "e: file:///src/Broken.kt:1:1 unresolved reference: nope"
+exit 1
+GRADLE
+chmod +x "$tmp/gradlew"
+env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp timeout 10 "$heavy" "$tmp/gradlew" > /dev/null 2>"$tmp/err"
+rc=$?
+[ "$rc" = 1 ] || fail "$scene: a source error exited $rc, expected 1"
+grep -q 'retried once' "$tmp/err" && fail "$scene: a source error was retried"
+
 org=$tmp/org
 mkdir -p "$org/scripts/agents/lib"
 cp "$heavy" "$org/scripts/agents/"
-cp "$here/root.sh" "$here/worktree-disk.sh" "$org/scripts/agents/lib/"
+cp "$here/root.sh" "$here/worktree-disk.sh" "$here/kotlin-cache.sh" "$org/scripts/agents/lib/"
 gateway() { (cd "$tmp" && env -u VIPTV_PLAYBACK_GATEWAY "$@" "$org/scripts/agents/heavy.sh" bash -c 'echo "${VIPTV_PLAYBACK_GATEWAY-unset}"'); }
 seen=$(gateway)
 [ "$seen" = unset ] || fail "without a gateway clone the command got '$seen'"
