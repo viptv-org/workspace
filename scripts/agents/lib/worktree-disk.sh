@@ -128,11 +128,29 @@ worktree_roots() {
     return 0
 }
 
+# Another registered worktree of one of the org's repositories below a folder,
+# at any depth. The removed worktree itself and the main clones do not count.
+registered_worktree_below() {
+    local folder=$1 skip=$2 main d wt real
+    for main in "${WS_ROOT:-$ORG_ROOT}" "$ORG_ROOT"/*/; do
+        d=${main%/}
+        { [ -d "$d/.git" ] || [ -f "$d/.git" ]; } || continue
+        while IFS= read -r wt; do
+            real=$(realpath -m -- "$wt")
+            [ "$real" = "$skip" ] && continue
+            case $real in
+                "$folder"/*) printf '%s\n' "$real"; return 0 ;;
+            esac
+        done < <(git -C "$d" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+    done
+    return 1
+}
+
 # Remove a claim: its worktree, its parent folder and the symlink naming it.
 # 0 removed; 1 not an agent worktree, left alone; 2 parent folder kept because
 # it holds another worktree.
 remove_agent_worktree() {
-    local repo=$1 wt=$2 real parent base n root roots ok=0 link
+    local repo=$1 wt=$2 real parent base n root roots ok=0 link other
     real=$(realpath -m -- "$wt")
     parent=$(dirname -- "$real")
     base=$(basename -- "$parent")
@@ -152,8 +170,13 @@ remove_agent_worktree() {
         rmdir -- "$parent" 2>/dev/null || true
         return 0
     fi
-    if [ -n "$(find "$parent" -mindepth 2 -maxdepth 2 -name .git 2>/dev/null)" ]; then
-        echo "left $parent: it holds another worktree" >&2
+    if other=$(registered_worktree_below "$parent" "$real"); then
+        echo "left $parent: it holds $other" >&2
+        return 2
+    fi
+    other=$(find "$parent" -mindepth 1 -name .git -print -quit 2>/dev/null)
+    if [ -n "$other" ]; then
+        echo "left $parent: it holds $other" >&2
         return 2
     fi
     rm -rf -- "$parent"
