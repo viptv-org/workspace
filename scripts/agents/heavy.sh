@@ -25,7 +25,9 @@
 # kept as <mktemp log>-lock-timeout.log. agent_gradle keeps stdout and stderr
 # apart on the way out, logs both, passes TERM/INT/HUP on to the command's
 # process group, and returns after a background process still holding the pipe
-# (it stops the log tail a second after the command exits). When an outer
+# (it stops the log tail a second after the command exits). The command is
+# started through setpriv --pdeathsig TERM when setpriv is available, so a KILL
+# of heavy.sh still ends it instead of leaving it with the slot. When an outer
 # wrapper (a gate, or a nested heavy.sh) set VIPTV_GRADLE_LOCK_RETRY, the command
 # is exec'd directly and that wrapper keeps the single retry and the signals.
 # --status prints the slots and the waiting line without taking a slot; --help
@@ -220,7 +222,11 @@ while :; do
             [ -z "${VIPTV_GRADLE_LOCK_RETRY:-}" ] || exec "$@"
             agent_log=$(mktemp "${TMPDIR:-/tmp}/viptv-agent-gradle-XXXXXX.log")
             code=0
-            agent_gradle "$agent_log" "$@" || code=$?
+            if command -v setpriv >/dev/null 2>&1; then
+                agent_gradle "$agent_log" setpriv --pdeathsig TERM "$@" || code=$?
+            else
+                agent_gradle "$agent_log" "$@" || code=$?
+            fi
             if [ ! -e "${agent_log%.log}-lock-timeout.log" ]; then
                 rm -f "$agent_log"
             fi

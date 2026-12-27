@@ -398,6 +398,32 @@ kill "$bg" 2>/dev/null
 for i in $(seq 50); do flock -n "$tmp/viptv-heavy-build.lock" true 2>/dev/null && break; sleep 0.1; done
 flock -n "$tmp/viptv-heavy-build.lock" true || fail "$scene: the slot is still held"
 
+scene "a KILLed heavy.sh takes its command and frees the slot" 1
+if command -v setpriv >/dev/null 2>&1; then
+    cat > "$tmp/exec-long" <<'SH'
+#!/usr/bin/env bash
+echo $$ > "$CHILD_PID"
+exec sleep 60
+SH
+    chmod +x "$tmp/exec-long"
+    export CHILD_PID=$tmp/child.pid
+    rm -f "$CHILD_PID"
+    env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp "$heavy" "$tmp/exec-long" > /dev/null 2>"$tmp/err" &
+    hp=$!
+    until_true test -s "$CHILD_PID" || fail "$scene: the command did not start"
+    child=$(cat "$CHILD_PID" 2>/dev/null)
+    kill -KILL "$hp"
+    wait "$hp"
+    rc=$?
+    [ "$rc" = 137 ] || fail "$scene: heavy exited $rc, expected 137"
+    for i in $(seq 50); do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$child" 2>/dev/null && fail "$scene: the command survived the killed wrapper"
+    for i in $(seq 50); do flock -n "$tmp/viptv-heavy-build.lock" true 2>/dev/null && break; sleep 0.1; done
+    flock -n "$tmp/viptv-heavy-build.lock" true || fail "$scene: the slot is still held"
+else
+    echo "  (setpriv is not available; skipped)"
+fi
+
 org=$tmp/org
 mkdir -p "$org/scripts/agents/lib"
 cp "$heavy" "$org/scripts/agents/"

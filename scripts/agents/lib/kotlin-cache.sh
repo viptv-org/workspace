@@ -101,7 +101,7 @@ restore_signal_traps() {
 }
 
 agent_gradle() {
-    local log=$1 code=0 first dir pout perr cmd_pid sig= grace=0 attempt=1 had_m=0
+    local log=$1 code=0 first= dir= pout= perr= cmd_pid= sig= grace=0 attempt=1 had_m=0
     local old_term old_int old_hup
     shift
     if [ -n "${VIPTV_GRADLE_LOCK_RETRY:-}" ]; then
