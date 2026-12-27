@@ -27,10 +27,14 @@
 # for the whole read or write of an entry, and under many concurrent builds a
 # big entry on the shared disk can hold it past Gradle's fixed 60 s wait, which
 # fails the run with "Timeout waiting to lock". agent_gradle streams the run's
-# output through tee, and when the run failed only on that message it keeps the
-# first log as <log>-lock-timeout.log and runs the command once more. A source
-# error or failing test beside the message, or a second timeout, is the run's
-# result. A nested wrapper sees VIPTV_GRADLE_LOCK_RETRY and runs its command
+# stdout and stderr to the caller separately while logging both, runs the
+# command in its own process group so a TERM, INT or HUP to the wrapper reaches
+# the command (and its children), and when the run failed only on that message
+# keeps the first log as <log>-lock-timeout.log and runs the command once more.
+# A source error or failing test beside the message, or a second timeout, is the
+# run's result. The log tail stops a second after the command exits even when a
+# background process still holds its output, so heavy.sh does not wait on that
+# process. A nested wrapper sees VIPTV_GRADLE_LOCK_RETRY and runs its command
 # without wrapping, so heavy.sh -> dev-build.sh retries the run once, not twice.
 # Source this file, then:
 #
@@ -78,27 +82,81 @@ lock_timeout_only() {
     grep -q 'Timeout waiting to lock' "$1" 2>/dev/null && ! real_failure "$1"
 }
 
+running() {
+    local state
+    state=$(ps -o stat= -p "$1" 2>/dev/null | tr -d '[:space:]') || return 1
+    case $state in ''|Z*) return 1 ;; esac
+    return 0
+}
+
+alive() { kill -0 "$1" 2>/dev/null; }
+
+restore_signal_traps() {
+    local term=$1 int=$2 hup=$3
+    if [ -n "$term" ]; then eval "$term"; else trap - TERM; fi
+    if [ -n "$int" ]; then eval "$int"; else trap - INT; fi
+    if [ -n "$hup" ]; then eval "$hup"; else trap - HUP; fi
+}
+
 agent_gradle() {
-    local log=$1 code=0 first had_pipefail=0
+    local log=$1 code=0 first dir pout perr cmd_pid sig= grace=0 attempt=1 had_m=0
+    local old_term old_int old_hup
     shift
     if [ -n "${VIPTV_GRADLE_LOCK_RETRY:-}" ]; then
         "$@"
         return
     fi
-    shopt -qo pipefail && had_pipefail=1
-    set -o pipefail
-    VIPTV_GRADLE_LOCK_RETRY=1 "$@" 2>&1 | tee "$log" || code=${PIPESTATUS[0]}
-    [ "$had_pipefail" = 1 ] || set +o pipefail
-    [ "$code" = 0 ] && return 0
-    lock_timeout_only "$log" || return "$code"
-    first=${log%.log}-lock-timeout.log
-    [ "$first" != "$log" ] || first=$log.lock-timeout
-    mv -f "$log" "$first"
-    echo "gradle: another process held a Gradle lock past the wait (its log is $first); retried once"
-    code=0
-    set -o pipefail
-    VIPTV_GRADLE_LOCK_RETRY=1 "$@" 2>&1 | tee "$log" || code=${PIPESTATUS[0]}
-    [ "$had_pipefail" = 1 ] || set +o pipefail
+    case $- in *m*) had_m=1 ;; esac
+    old_term=$(trap -p TERM)
+    old_int=$(trap -p INT)
+    old_hup=$(trap -p HUP)
+    trap 'sig=TERM; [ -z "$cmd_pid" ] || ! alive "$cmd_pid" || kill -s TERM -- "-$cmd_pid" 2>/dev/null || kill -s TERM "$cmd_pid" 2>/dev/null' TERM
+    trap 'sig=INT; [ -z "$cmd_pid" ] || ! alive "$cmd_pid" || kill -s INT -- "-$cmd_pid" 2>/dev/null || kill -s INT "$cmd_pid" 2>/dev/null' INT
+    trap 'sig=HUP; [ -z "$cmd_pid" ] || ! alive "$cmd_pid" || kill -s HUP -- "-$cmd_pid" 2>/dev/null || kill -s HUP "$cmd_pid" 2>/dev/null' HUP
+    : > "$log"
+    while :; do
+        [ -z "$sig" ] || break
+        dir=$(mktemp -d "${TMPDIR:-/tmp}/viptv-agent-gradle-XXXXXX") || { code=1; break; }
+        mkfifo "$dir/out" "$dir/err" || { rm -rf "$dir"; code=1; break; }
+        tee -a "$log" < "$dir/out" &
+        pout=$!
+        tee -a "$log" < "$dir/err" >&2 &
+        perr=$!
+        grace=0
+        set -m
+        VIPTV_GRADLE_LOCK_RETRY=1 "$@" > "$dir/out" 2> "$dir/err" <&0 &
+        cmd_pid=$!
+        [ "$had_m" = 1 ] || set +m
+        while :; do
+            wait "$cmd_pid"
+            code=$?
+            [ "$code" -gt 128 ] && alive "$cmd_pid" && continue
+            break
+        done
+        cmd_pid=
+        while running "$pout" || running "$perr"; do
+            [ "$grace" -lt 20 ] || break
+            sleep 0.05
+            grace=$((grace + 1))
+        done
+        kill -TERM "$pout" "$perr" 2>/dev/null
+        wait "$pout" "$perr" 2>/dev/null || true
+        rm -rf "$dir"
+        [ -z "$sig" ] || break
+        [ "$code" = 0 ] && break
+        [ "$attempt" = 1 ] || break
+        lock_timeout_only "$log" || break
+        first=${log%.log}-lock-timeout.log
+        [ "$first" != "$log" ] || first=$log.lock-timeout
+        mv -f "$log" "$first"
+        echo "gradle: another process held a Gradle lock past the wait (its log is $first); retried once"
+        attempt=2
+        : > "$log"
+    done
+    if [ -n "$old_term" ]; then eval "$old_term"; else trap - TERM; fi
+    if [ -n "$old_int" ]; then eval "$old_int"; else trap - INT; fi
+    if [ -n "$old_hup" ]; then eval "$old_hup"; else trap - HUP; fi
+    [ -z "$sig" ] || kill -s "$sig" "$$" 2>/dev/null
     return "$code"
 }
 
@@ -118,29 +176,37 @@ gate_gradle() {
     trap 'sig=HUP' HUP
     VIPTV_GRADLE_LOCK_RETRY=1 "$@" > "$log" 2>&1
     code=$?
-    eval "$old_term"
-    eval "$old_int"
-    eval "$old_hup"
     if [ -n "$sig" ]; then
+        restore_signal_traps "$old_term" "$old_int" "$old_hup"
         kill -s "$sig" "$$" 2>/dev/null
         return "$code"
     fi
-    [ $code = 0 ] && return 0
-    read -r crash reason <<< "$(build_crash "$log")"
-    if [ -z "$crash" ] && client_stopped "$log" "$code"; then
-        crash=stopped-from-outside
+    if [ "$code" != 0 ]; then
+        read -r crash reason <<< "$(build_crash "$log")"
+        if [ -z "$crash" ] && client_stopped "$log" "$code"; then
+            crash=stopped-from-outside
+        fi
+        if [ -n "$crash" ]; then
+            first=${log%.log}-$crash.log
+            mv -f "$log" "$first"
+            if [ "$crash" = cache-fault ]; then
+                clear_kotlin_caches "$clone"
+                cleared="deleted $clone's build/kotlin caches and "
+            fi
+            if [ "$crash" = stopped-from-outside ]; then
+                echo "gate: the build was stopped from outside; trying once more (its log is $first)"
+            else
+                echo "gate: $reason (its log is $first); ${cleared}retried"
+            fi
+            VIPTV_GRADLE_LOCK_RETRY=1 "$@" > "$log" 2>&1
+            code=$?
+        fi
     fi
-    [ -n "$crash" ] || return $code
-    first=${log%.log}-$crash.log
-    mv -f "$log" "$first"
-    if [ "$crash" = cache-fault ]; then
-        clear_kotlin_caches "$clone"
-        cleared="deleted $clone's build/kotlin caches and "
-    fi
-    if [ "$crash" = stopped-from-outside ]; then
-        echo "gate: the build was stopped from outside; trying once more (its log is $first)"
+    if [ -n "$sig" ]; then
+        restore_signal_traps "$old_term" "$old_int" "$old_hup"
+        kill -s "$sig" "$$" 2>/dev/null
     else
-        echo "gate: $reason (its log is $first); ${cleared}retried"
+        restore_signal_traps "$old_term" "$old_int" "$old_hup"
     fi
-    VIPTV_GRADLE_LOCK_RETRY=1 "$@" > "$log" 2>&1
+    return "$code"
 }

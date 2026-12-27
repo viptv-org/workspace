@@ -8,9 +8,11 @@
 # holder is unknown, --help prints usage and bad options are refused, the shared
 # cargo target touches a worktree's sources only when it switches to that
 # worktree, a configured fast disk gives the command TMPDIR and JVMs
-# java.io.tmpdir there, and a Gradle lock timeout is retried once through the
-# shared helper while a source error is not. A playback-gateway clone in the org
-# root reaches the command as VIPTV_PLAYBACK_GATEWAY.
+# java.io.tmpdir there, a Gradle lock timeout is retried once through the shared
+# helper while a source error is not, stdout and stderr stay apart, a signal to
+# heavy.sh reaches the command and frees the slot, and a background process does
+# not hold heavy.sh. A playback-gateway clone in the org root reaches the
+# command as VIPTV_PLAYBACK_GATEWAY.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 heavy=$here/../heavy.sh
@@ -324,12 +326,77 @@ SH
 chmod +x "$tmp/term"
 for marker in '' 1; do
     rm -f "$ATTEMPTS"
-    VIPTV_GRADLE_LOCK_RETRY=$marker env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp \
-        timeout 10 "$heavy" "$tmp/term" > /dev/null 2>"$tmp/err"
+    ( VIPTV_GRADLE_LOCK_RETRY=$marker env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp \
+        timeout 10 "$heavy" "$tmp/term" > /dev/null 2>"$tmp/err" ) 2>/dev/null
     rc=$?
     [ "$rc" = 143 ] || fail "$scene: marker '$marker' exited $rc, expected 143"
     [ "$(cat "$ATTEMPTS")" = 1 ] || fail "$scene: marker '$marker' ran the command $(cat "$ATTEMPTS") time(s), expected 1"
 done
+
+scene "stdout and stderr stay apart on the way out" 1
+cat > "$tmp/both" <<'SH'
+#!/usr/bin/env bash
+echo "on stdout"
+echo "on stderr" >&2
+SH
+chmod +x "$tmp/both"
+out=$(env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp "$heavy" "$tmp/both" 2>"$tmp/err")
+rc=$?
+[ "$rc" = 0 ] || fail "$scene: exit $rc"
+[ "$out" = "on stdout" ] || fail "$scene: stdout was '$out'"
+[ "$(cat "$tmp/err")" = "on stderr" ] || fail "$scene: stderr was '$(cat "$tmp/err")'"
+env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp "$heavy" "$tmp/both" > "$tmp/out" 2>"$tmp/err"
+[ "$(cat "$tmp/out")" = "on stdout" ] || fail "$scene: stdout redirection got '$(cat "$tmp/out")'"
+[ "$(cat "$tmp/err")" = "on stderr" ] || fail "$scene: stderr redirection got '$(cat "$tmp/err")'"
+
+scene "a signal to heavy.sh reaches the command and frees the slot" 1
+cat > "$tmp/long" <<'SH'
+#!/usr/bin/env bash
+echo $$ > "$LONG_PID"
+sleep 60 &
+echo $! > "$SLEEP_PID"
+wait
+SH
+chmod +x "$tmp/long"
+export LONG_PID=$tmp/long.pid SLEEP_PID=$tmp/sleep.pid
+rm -f "$LONG_PID" "$SLEEP_PID"
+env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp "$heavy" "$tmp/long" > /dev/null 2>"$tmp/err" &
+hp=$!
+until_true test -s "$LONG_PID" || fail "$scene: the command did not start"
+child=$(cat "$LONG_PID" 2>/dev/null)
+sleeper=$(cat "$SLEEP_PID" 2>/dev/null)
+kill -TERM "$hp"
+wait "$hp"
+rc=$?
+[ "$rc" = 143 ] || fail "$scene: heavy exited $rc, expected 143"
+for i in $(seq 50); do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
+kill -0 "$child" 2>/dev/null && fail "$scene: the command survived the signal"
+kill -0 "$sleeper" 2>/dev/null && fail "$scene: the command's child survived the signal"
+flock -n "$tmp/viptv-heavy-build.lock" true || fail "$scene: the slot is still held"
+
+scene "a background process does not hold heavy.sh" 1
+cat > "$tmp/bg" <<'SH'
+#!/usr/bin/env bash
+sleep 60 &
+echo $! > "$BGPID"
+echo started
+SH
+chmod +x "$tmp/bg"
+export BGPID=$tmp/bg.pid
+rm -f "$BGPID"
+start=$SECONDS
+env -u VIPTV_FAST_DISK VIPTV_FAST_DISK_FILE=$tmp/no-fast-disk TMPDIR=$tmp timeout 15 "$heavy" "$tmp/bg" > "$tmp/out" 2>"$tmp/err"
+rc=$?
+elapsed=$((SECONDS - start))
+[ "$rc" = 0 ] || fail "$scene: exit $rc: $(cat "$tmp/err")"
+[ "$elapsed" -lt 5 ] || fail "$scene: heavy waited $elapsed s for the background process"
+[ "$(cat "$tmp/out")" = started ] || fail "$scene: output was '$(cat "$tmp/out")'"
+sleep 0.2
+bg=$(cat "$BGPID" 2>/dev/null)
+kill -0 "$bg" 2>/dev/null || fail "$scene: the background process did not start"
+kill "$bg" 2>/dev/null
+for i in $(seq 50); do flock -n "$tmp/viptv-heavy-build.lock" true 2>/dev/null && break; sleep 0.1; done
+flock -n "$tmp/viptv-heavy-build.lock" true || fail "$scene: the slot is still held"
 
 org=$tmp/org
 mkdir -p "$org/scripts/agents/lib"

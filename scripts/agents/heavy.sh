@@ -22,9 +22,12 @@
 # clone exists: app builds need it and can't find it from a fast-disk worktree.
 # The command runs through lib/kotlin-cache.sh's agent_gradle, so a run that
 # failed only on "Timeout waiting to lock" is retried once with the first log
-# kept as <mktemp log>-lock-timeout.log; when an outer wrapper (a gate, or a
-# nested heavy.sh) set VIPTV_GRADLE_LOCK_RETRY, the command is exec'd directly
-# and that wrapper keeps the single retry.
+# kept as <mktemp log>-lock-timeout.log. agent_gradle keeps stdout and stderr
+# apart on the way out, logs both, passes TERM/INT/HUP on to the command's
+# process group, and returns after a background process still holding the pipe
+# (it stops the log tail a second after the command exits). When an outer
+# wrapper (a gate, or a nested heavy.sh) set VIPTV_GRADLE_LOCK_RETRY, the command
+# is exec'd directly and that wrapper keeps the single retry and the signals.
 # --status prints the slots and the waiting line without taking a slot; --help
 # prints the usage.
 # Usage: scripts/agents/heavy.sh ./gradlew --max-workers=1 :composeApp:desktopTest
