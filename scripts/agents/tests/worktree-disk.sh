@@ -142,6 +142,37 @@ check '[ ! -L "$org/.worktrees/tv-web-8" ] && [ ! -e "$org/.worktrees/tv-web-8" 
 check '[ -d "$tmp/fast/worktrees" ]' "merge: the worktrees root survives"
 check '! git -C "$org/tv-web" worktree list --porcelain | grep -q tv-web-8' "merge: git no longer lists the worktree"
 
+# --- a nested worktree (the old-code proof) keeps the claim folder
+setup
+mkdir -p "$tmp/fast"
+export VIPTV_FAST_DISK=$tmp/fast
+claim tv-web 12 fix/12-x
+git -C "$org/tv-web" worktree add -q --detach "$tmp/fast/worktrees/tv-web-12/old/tv-web" origin/main
+echo '[{"name":"checks","bucket":"pass"}]' > "$FAKE/checks"
+echo deadbeef > "$FAKE/merged"
+echo fix/12-x > "$FAKE/branch"
+bash "$org/scripts/agents/merge-pr.sh" tv-web 1 > "$tmp/out" 2>&1
+code=$?
+check '[ "$code" = 0 ]' "nested merge: exit 0"
+grep -q "left $tmp/fast/worktrees/tv-web-12: it holds $tmp/fast/worktrees/tv-web-12/old/tv-web" "$tmp/out" || fail "nested merge: the nested worktree is not named"
+check '[ ! -e "$tmp/fast/worktrees/tv-web-12/tv-web" ]' "nested merge: the merged worktree is gone"
+check '[ -e "$tmp/fast/worktrees/tv-web-12/old/tv-web/.git" ]' "nested merge: the nested worktree survives"
+check '[ -L "$org/.worktrees/tv-web-12" ]' "nested merge: the claim symlink stays while its folder is kept"
+
+# --- a nested worktree registered through a symlink is found through the documented symlink
+setup
+mkdir -p "$tmp/fast"
+export VIPTV_FAST_DISK=$tmp/fast
+claim tv-web 14 fix/14-x
+ln -s "$tmp/fast/worktrees/tv-web-14" "$tmp/alias-14"
+git -C "$org/tv-web" worktree add -q --detach "$tmp/alias-14/old/tv-web" origin/main
+. "$org/scripts/agents/lib/worktree-disk.sh"
+export ORG_ROOT=$org WS_ROOT=$org
+remove_agent_worktree tv-web "$org/.worktrees/tv-web-14/tv-web" > "$tmp/out" 2>&1; rc=$?
+check '[ "$rc" = 2 ]' "nested symlink: returns 2"
+check '[ -e "$tmp/fast/worktrees/tv-web-14/old/tv-web/.git" ]' "nested symlink: the nested worktree survives"
+grep -q "it holds $tmp/fast/worktrees/tv-web-14/old/tv-web" "$tmp/out" || fail "nested symlink: the nested worktree is not named"
+
 # --- a worktree outside both roots is left alone
 setup
 export VIPTV_FAST_DISK=$tmp/fast
@@ -206,6 +237,21 @@ mkdir -p "$org/.worktrees/app-1459/app"
 ln -s /nonexistent "$org/.worktrees/app-1459/design"
 fake_remove app "$org/.worktrees/app-1459/app" 2>/dev/null; rc=$?
 check '[ ! -e "$org/.worktrees/app-1459" ]' "cleanup: a claim folder holding only a leftover symlink is removed"
+
+mkdir -p "$org/.worktrees/app-1460/app" "$org/.worktrees/app-1460/old/app"
+: > "$org/.worktrees/app-1460/app/.git"
+: > "$org/.worktrees/app-1460/old/app/.git"
+fake_remove app "$org/.worktrees/app-1460/app" > "$tmp/out" 2>&1; rc=$?
+check '[ "$rc" = 2 ]' "cleanup: a .git below the worktree keeps the claim folder"
+check '[ -d "$org/.worktrees/app-1460" ]' "cleanup: that claim folder survives"
+grep -q "it holds $org/.worktrees/app-1460/old/app/.git" "$tmp/out" || fail "cleanup: the unknown .git is not named"
+
+mkdir -p "$org/.worktrees/app-1461/app" "$org/.worktrees/app-1461/notes"
+: > "$org/.worktrees/app-1461/app/.git"
+fake_remove app "$org/.worktrees/app-1461/app" > "$tmp/out" 2>&1; rc=$?
+check '[ "$rc" = 0 ]' "cleanup: a claim folder with nothing nested returns 0"
+check '[ ! -e "$org/.worktrees/app-1461" ]' "cleanup: that folder is removed with its notes"
+! grep -q '^left ' "$tmp/out" || fail "cleanup: nothing nested still reports a left folder"
 
 # --- a bad setting is reported instead of silently used
 export VIPTV_FAST_DISK=$tmp/missing
