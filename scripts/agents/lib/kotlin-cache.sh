@@ -83,10 +83,11 @@ lock_timeout_only() {
 }
 
 running() {
-    local state
-    state=$(ps -o stat= -p "$1" 2>/dev/null | tr -d '[:space:]') || return 1
-    case $state in ''|Z*) return 1 ;; esac
-    return 0
+    local stat state
+    read -r stat 2>/dev/null < "/proc/$1/stat" || return 1
+    stat=${stat##*) }
+    state=${stat%% *}
+    [ "$state" != Z ]
 }
 
 alive() { kill -0 "$1" 2>/dev/null; }
@@ -115,7 +116,7 @@ agent_gradle() {
     trap 'sig=HUP; [ -z "$cmd_pid" ] || ! alive "$cmd_pid" || kill -s HUP -- "-$cmd_pid" 2>/dev/null || kill -s HUP "$cmd_pid" 2>/dev/null' HUP
     : > "$log"
     while :; do
-        [ -z "$sig" ] || break
+        if [ -n "$sig" ]; then break; fi
         dir=$(mktemp -d "${TMPDIR:-/tmp}/viptv-agent-gradle-XXXXXX") || { code=1; break; }
         mkfifo "$dir/out" "$dir/err" || { rm -rf "$dir"; code=1; break; }
         tee -a "$log" < "$dir/out" &
@@ -128,35 +129,32 @@ agent_gradle() {
         cmd_pid=$!
         [ "$had_m" = 1 ] || set +m
         while :; do
-            wait "$cmd_pid"
-            code=$?
-            [ "$code" -gt 128 ] && alive "$cmd_pid" && continue
+            if wait "$cmd_pid"; then code=0; else code=$?; fi
+            if [ "$code" -gt 128 ] && alive "$cmd_pid"; then continue; fi
             break
         done
         cmd_pid=
         while running "$pout" || running "$perr"; do
-            [ "$grace" -lt 20 ] || break
+            if [ "$grace" -ge 20 ]; then break; fi
             sleep 0.05
             grace=$((grace + 1))
         done
-        kill -TERM "$pout" "$perr" 2>/dev/null
+        kill -TERM "$pout" "$perr" 2>/dev/null || true
         wait "$pout" "$perr" 2>/dev/null || true
         rm -rf "$dir"
-        [ -z "$sig" ] || break
-        [ "$code" = 0 ] && break
-        [ "$attempt" = 1 ] || break
-        lock_timeout_only "$log" || break
+        if [ -n "$sig" ]; then break; fi
+        if [ "$code" = 0 ]; then break; fi
+        if [ "$attempt" != 1 ]; then break; fi
+        if ! lock_timeout_only "$log"; then break; fi
         first=${log%.log}-lock-timeout.log
-        [ "$first" != "$log" ] || first=$log.lock-timeout
+        if [ "$first" = "$log" ]; then first=$log.lock-timeout; fi
         mv -f "$log" "$first"
         echo "gradle: another process held a Gradle lock past the wait (its log is $first); retried once"
         attempt=2
         : > "$log"
     done
-    if [ -n "$old_term" ]; then eval "$old_term"; else trap - TERM; fi
-    if [ -n "$old_int" ]; then eval "$old_int"; else trap - INT; fi
-    if [ -n "$old_hup" ]; then eval "$old_hup"; else trap - HUP; fi
-    [ -z "$sig" ] || kill -s "$sig" "$$" 2>/dev/null
+    restore_signal_traps "$old_term" "$old_int" "$old_hup"
+    if [ -n "$sig" ]; then kill -s "$sig" "$$" 2>/dev/null; fi
     return "$code"
 }
 
