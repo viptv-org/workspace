@@ -25,9 +25,9 @@
 #                                       through the backend's gateway API;
 #                                       prints a code to approve from the account
 #                                       that owns the registration when it has no
-#                                       session yet. After lost answers it also
-#                                       revokes the keys it issued that the backend
-#                                       certainly does not hold (UNSETTLED until then)
+#                                       session yet. A new key whose answer was lost
+#                                       stays active (UNSETTLED) until a later repair
+#                                       has registered another one for certain
 #   dev-gateway.sh release <backend-dir>  sync, then build and restart the dev
 #                                       backend from <backend-dir> when the
 #                                       rolled-out gateway contains the backend's
@@ -52,7 +52,7 @@
 #
 # Overrides: DEV_GATEWAY_CHECKOUT (default <org>/playback-gateway),
 # DEV_GATEWAY_STATE (gateway env file `env`, REVISION, logs, the approved
-# check-session.json and next to it the ID of the registered key; default
+# check-session.json and next to it the IDs of UNSETTLED keys; default
 # ~/.local/state/viptv-gateway), DEV_GATEWAY_K8S (default k8s-dev.sh next to
 # this script), DEV_GATEWAY_DOCKER (the contract test's docker command, default
 # lib/docker-on-podman.sh, which says where its images go), DEV_BACKEND_KMP (the

@@ -5,12 +5,13 @@
 # signed-out session fail and name the repair; repair asks for an approval once,
 # registers a new key without changing the registration, signs out an account that
 # does not own it, and replaces only a key the gateway does not know; a new key is
-# revoked when the backend says it did not save it and kept when that is unknown; keys
-# left over from lost answers are revoked once it is certain which key the backend
-# holds, and the key it holds never is; the
-# session survives overlapping checks and a lost answer; credentials go to the
-# configured HTTPS origins only, never after a redirect, over plain HTTP or to an
-# untrusted certificate; and no key or token reaches the output or a command line.
+# revoked when the backend says it did not save it and stays pending when that is
+# unknown; pending keys are revoked only after the backend confirmed a newer one in
+# the same repair, whatever a restored database holds, and a key issued by hand never
+# is, whatever its label; the session survives overlapping checks and a lost answer;
+# credentials go to the configured HTTPS origins only, never after a redirect, over
+# plain HTTP or to an untrusted certificate; and no key or token reaches the output or
+# a command line.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 script=$here/../dev-gateway.sh
@@ -46,7 +47,14 @@ run() {
 }
 lose() { echo "$*" > "$fake/lose"; }
 changed() { grep -qE 'PUT|gateway (POST|DELETE)' "$fake/requests"; }
-other_key() { admin POST "" '{"label":"other","namespaces":["dev"],"scopes":[],"expires_at":null}' | jq -r .key.id; }
+by_hand() { admin POST "" '{"label":"Backend registration home-id","namespaces":["dev"],"scopes":["capabilities","create","read","renew","release"],"expires_at":null}'; }
+hold() { post /test/hold "{\"id\":$(jq -R 'if . == "null" then null else . end' <<<"$1"),\"raise\":$2}" > /dev/null; }
+ids() { admin GET "" | jq -c "[.items[$1][].id]"; }
+key() { admin GET "" | jq -r ".items[$1].id"; }
+pending() {
+    grep -qE 'pgk_|[0-9a-f]{64}' "$state/check-session.json.pending" && echo "a secret"
+    jq -c '."home-id"' "$state/check-session.json.pending"
+}
 unsettled='^UNSETTLED: .*"Home gateway".*dev-gateway.sh repair$'
 asked() { grep -c -- "$1" "$fake/requests"; }
 admin() { curl -sS -X "$1" -H 'Authorization: Bearer bootstrap-secret-value' "$gateway/v1/keys$2" ${3:+-d "$3"}; }
@@ -85,7 +93,7 @@ echo "a stable bootstrap key does not hide a refused registered key:"
 post /test/new-store > /dev/null
 post /test/seed > /dev/null
 seeded=$(admin GET "" | jq -r '.items[0].id')
-other_key > /dev/null
+by_hand > /dev/null
 admin DELETE "/$seeded" > /dev/null
 run registered
 [ $code = 1 ] && grep -q '^DRIFT: .*"Home gateway" (gateway_key_rejected); run scripts/agents/dev-gateway.sh repair$' <<<"$out" ||
@@ -153,7 +161,7 @@ for answer in "gateway_already_configured [true]" "gateway_unavailable [true]" "
 done
 rm "$fake/refuse-put"
 
-for how in connection proxy; do
+for how in connection proxy blank; do
     echo "a saved key whose answer is lost ($how) survives an unreachable gateway:"
     post /test/new-store > /dev/null
     lose PUT /api/gateways/home-id "$how" done 1 99
@@ -164,9 +172,9 @@ for how in connection proxy; do
     [ "$(revoked)" = '[false]' ] || fail "the key the backend saved is not active: $(revoked)"
     rm -f "$fake/down"
     run registered
-    [ $code = 0 ] || fail "the backend was left with a refused key ($code): $out"
+    [ $code = 0 ] && grep -q "$unsettled" <<<"$out" && ! changed || fail "the check of a key saved without an answer did more or less than warn ($code): $out"
     run repair
-    [ $code = 0 ] && [ "$(revoked)" = '[false]' ] || fail "the next repair did not leave the saved key alone ($code, $(revoked)): $out"
+    [ $code = 0 ] && [ "$(revoked)" = '[true,false]' ] && [ "$(asked PUT)" = 1 ] || fail "one new key did not settle the lost answer ($code, $(revoked)): $out"
 done
 
 echo "a key whose answer is lost is offered again:"
@@ -175,19 +183,12 @@ lose PUT /api/gateways/home-id connection undone 1 0
 run repair
 [ $code = 0 ] && grep -q '^registered a new key for "Home gateway"$' <<<"$out" && [ "$(revoked)" = '[false]' ] && [ "$(asked '^gateway POST /v1/keys$')" = 1 ] ||
     fail "one lost answer was not settled with the same key ($code, $(revoked)): $out"
-
-echo "the only active key is the one the backend holds:"
-post /test/new-store > /dev/null
-lose PUT /api/gateways/home-id connection done 99 0
-run repair
-rm "$fake/lose"
-[ $code = 0 ] && [ "$(tail -1 <<<"$out")" = 'registered gateway ok: "Home gateway"' ] && [ "$(revoked)" = '[false]' ] ||
-    fail "an accepted key with no other active one was not enough ($code, $(revoked)): $out"
+[ "$(pending)" = '[]' ] || fail "a key registered with a definite answer stayed pending: $(pending)"
 
 for lost in 1 2 3; do
     echo "a key that was not saved, then $lost saved without an answer:"
     post /test/new-store > /dev/null
-    other=$(other_key)
+    by_hand > /dev/null
     lose PUT /api/gateways/home-id proxy undone 99 0
     run repair
     [ $code = 1 ] && grep -q '^DRIFT: .*(gateway_key_rejected); run scripts/agents/dev-gateway.sh repair$' <<<"$out" && grep -q "$unsettled" <<<"$out" ||
@@ -197,9 +198,11 @@ for lost in 1 2 3; do
         lose PUT /api/gateways/home-id connection done 99 0
         run repair
         kept+=,false leftover+=,true
-        [ $code = 1 ] && grep -q "$unsettled" <<<"$out" || fail "a repair that cannot tell the registered key passed ($code): $out"
-        [ "$(revoked)" = "[false,$kept]" ] || fail "a key was revoked without knowing which one the backend holds: $(revoked)"
+        [ $code = 1 ] && grep -q "$unsettled" <<<"$out" || fail "a repair without a definite answer passed ($code): $out"
+        [ "$(revoked)" = "[false,$kept]" ] || fail "a key was revoked without a definite answer: $(revoked)"
+        [ "$(pending)" = "$(ids 1:)" ] || fail "the pending keys are $(pending), not the issued $(ids 1:)"
     done
+    [ "$(admin GET "" | jq '[.items[].spec.label] | unique | length')" = 1 ] || fail "the key issued by hand does not carry the script's label"
     run registered
     [ $code = 0 ] && grep -qx 'registered gateway ok: "Home gateway"' <<<"$out" && grep -q "$unsettled" <<<"$out" && ! changed ||
         fail "the check did not name the leftover keys next to an accepted one ($code): $out"
@@ -211,59 +214,93 @@ for lost in 1 2 3; do
     run repair
     [ "$(asked '^backend POST /api/auth/device/revoke-own$')" = "$((lost / 3))" ] || fail "only an account that cannot replace the key has to make room for the owner: $out"
     [ $code = 0 ] && [ "$(tail -1 <<<"$out")" = 'registered gateway ok: "Home gateway"' ] || fail "the repair after lost answers did not settle ($code): $out"
-    [ "$(revoked)" = "[false,$leftover,false]" ] || fail "the settled repair left other keys active than its own and the one it did not issue: $(revoked)"
-    [ "$(admin GET "" | jq -r '.items[0].id')" = "$other" ] || fail "the fixture lists the keys in another order"
+    [ "$(revoked)" = "[false,$leftover,false]" ] || fail "the settled repair left other keys active than its own and the one issued by hand: $(revoked)"
+    [ "$(asked PUT)" = 1 ] && [ "$(pending)" = '[]' ] || fail "the settled repair took more than one new key or left $(pending) pending: $(cat "$fake/requests")"
     run registered
     [ $code = 0 ] && [ "$out" = 'registered gateway ok: "Home gateway"' ] || fail "the check after the settled repair said something else ($code): $out"
     run repair
     [ $code = 0 ] && ! changed || fail "a settled registration was repaired again ($code): $(cat "$fake/requests")"
 done
-[ "$(stat -c %a "$state/check-session.json.keys")" = 600 ] || fail "the record of the registered key is readable by others"
-! grep -qE 'pgk_|[0-9a-f]{64}' "$state/check-session.json.keys" || fail "the record of the registered key holds a secret"
 
-# leave_active: the backend holds a new key for certain, and the one before it could not be revoked.
-leave_active() {
+echo "a database restored to a superseded key is found and repaired:"
+hold "$(key 1)" -1
+run registered
+[ $code = 1 ] && grep -q '^DRIFT: .*(gateway_key_rejected)' <<<"$out" || fail "a restored key that is revoked passed ($code): $out"
+run repair
+[ $code = 0 ] && [ "$(revoked)" = '[false,true,true,true,true,false,false]' ] || fail "the restored registration was not repaired ($code, $(revoked)): $out"
+
+echo "a database restored to an accepted key at the revision of a later one keeps that key:"
+post /test/new-store > /dev/null
+run repair
+hold null 1
+run repair
+[ $code = 0 ] && [ "$(revoked)" = '[false,false]' ] || fail "the fixture did not register two keys ($code, $(revoked)): $out"
+hold "$(key 0)" 0
+for command in registered repair; do
+    run "$command"
+    [ $code = 0 ] && [ "$out" = 'registered gateway ok: "Home gateway"' ] && ! changed || fail "$command did not leave a restored registration alone ($code): $out $(cat "$fake/requests")"
+done
+[ "$(revoked)" = '[false,false]' ] || fail "the key a restored database holds was revoked: $(revoked)"
+
+# leave_pending: the backend holds a new key for certain, and the one before it could not be revoked.
+leave_pending() {
     post /test/new-store > /dev/null
-    other_key > /dev/null
+    by_hand > /dev/null
     lose PUT /api/gateways/home-id proxy undone 99 0
     run repair
     lose DELETE '/v1/keys/*' connection undone 99 0
     run repair
     rm "$fake/lose"
-    [ $code = 1 ] && grep -q 'stays active' <<<"$out" && [ "$(revoked)" = '[false,false,false]' ] || fail "a leftover key that could not be revoked was not reported ($code, $(revoked)): $out"
+    [ $code = 1 ] && grep -q 'stays active' <<<"$out" && grep -q "$unsettled" <<<"$out" && [ "$(revoked)" = '[false,false,false]' ] ||
+        fail "a leftover key that could not be revoked was not reported ($code, $(revoked)): $out"
 }
-echo "a leftover key that could not be revoked goes with the next repair, without a new key:"
-leave_active
-lose DELETE '/v1/keys/*' connection undone 99 0
+echo "a leftover key that could not be revoked goes with the next new key, and so does the one that replaces it:"
+leave_pending
 run repair
-rm "$fake/lose"
-[ $code = 1 ] && grep -q "$unsettled" <<<"$out" && [ "$(asked 'PUT\|gateway POST')" = 0 ] || fail "a working key was replaced because another could not be revoked ($code): $(cat "$fake/requests")"
-run repair
-[ $code = 0 ] && [ "$(revoked)" = '[false,true,false]' ] && [ "$(asked PUT)" = 0 ] || fail "the certain key was not used to clean up ($code, $(revoked)): $(cat "$fake/requests")"
+[ $code = 0 ] && [ "$(revoked)" = '[false,true,true,false]' ] && [ "$(pending)" = '[]' ] || fail "the leftover keys were not settled ($code, $(revoked), $(pending)): $out"
 
-echo "a record the registration has moved on from proves nothing:"
-leave_active
-post /test/hold "{\"id\":\"$(admin GET "" | jq -r '.items[1].id')\"}" > /dev/null
+echo "a database restored to a pending key keeps it until a new one is registered for certain:"
+leave_pending
+hold "$(key 1)" 0
+run registered
+[ $code = 0 ] && grep -q "$unsettled" <<<"$out" && ! changed || fail "the check of a restored pending key did more or less than warn ($code): $out"
+lose PUT /api/gateways/home-id blank undone 6 0
 run repair
-[ $code = 0 ] && [ "$(revoked)" = '[false,true,true,false]' ] || fail "a key that was saved late was not settled ($code, $(revoked)): $out"
+[ $code = 1 ] && [ ! -e "$fake/lose" ] && grep -q "$unsettled" <<<"$out" && [ "$(revoked)" = '[false,false,false,false]' ] || fail "a key was revoked after an answer that was not the backend's ($code, $(revoked)): $out"
+echo gateway_already_configured > "$fake/refuse-put"
+run repair
+rm "$fake/refuse-put"
+[ $code = 1 ] && grep -q "$unsettled" <<<"$out" && [ "$(revoked)" = '[false,false,false,false,true]' ] && [ "$(pending)" = "$(ids 1:4)" ] ||
+    fail "a refused key did not go alone ($code, $(revoked), $(pending)): $out"
+run repair
+[ $code = 0 ] && [ "$(revoked)" = '[false,true,true,true,true,false]' ] && [ "$(pending)" = '[]' ] || fail "the restored registration was not settled ($code, $(revoked)): $out"
 
-echo "a restored database that reaches the recorded revision again proves nothing:"
-leave_active
-run repair
-post /test/hold "{\"id\":\"$(admin GET "" | jq -r '.items[1].id')\",\"raise\":-6}" > /dev/null
-lose PUT /api/gateways/home-id connection done 6 0
-run repair
-[ $code = 1 ] && [ ! -e "$fake/lose" ] && grep -q "$unsettled" <<<"$out" && [ "$(revoked)" = '[false,true,false,false]' ] || fail "an old record was taken for the new key's ($code, $(revoked)): $out"
-run repair
-[ $code = 0 ] && [ "$(revoked)" = '[false,true,true,true,false]' ] || fail "the restored registration was not settled ($code, $(revoked)): $out"
-
-echo "a key someone registered by hand is left alone:"
+echo "a repair that dies before the answer leaves its key pending:"
 post /test/new-store > /dev/null
-by_hand=$(admin POST "" '{"label":"by hand","namespaces":["dev"],"scopes":["capabilities","create","read","renew","release"],"expires_at":null}' | jq -r .key.id)
-other_key > /dev/null
-post /test/hold "{\"id\":\"$by_hand\"}" > /dev/null
+lose PUT /api/gateways/home-id connection done 99 0
+: > "$fake/requests"
+DEV_GATEWAY_RETRY_DELAY=60 API_KEY=bootstrap-secret-value python3 -I "$here/registered-gateway.py" repair --backend "$backend" --gateway "$gateway" --session "$state/check-session.json" > "$tmp/killed" 2>&1 &
+killed=$!
+for _ in $(seq 100); do grep -q PUT "$fake/requests" && break; sleep 0.1; done
+kill -9 "$killed" && wait "$killed" 2>/dev/null
+rm -f "$fake/lose"
+[ "$(revoked)" = '[false]' ] && [ "$(pending)" = "$(ids 0:)" ] || fail "the key of a killed repair is not pending: $(pending), $(revoked), $(cat "$tmp/killed")"
+run repair
+[ $code = 0 ] && [ "$(revoked)" = '[true,false]' ] || fail "the key of a killed repair was not settled ($code, $(revoked)): $out"
+
+echo "a key issued by hand with the script's label is never revoked:"
+by_hand > /dev/null
+run repair
+[ $code = 0 ] && ! changed && ! grep -q UNSETTLED <<<"$out" || fail "a key issued by hand next to the registered one was touched ($code): $out $(cat "$fake/requests")"
+hold "$(key 2)" 1
 run repair
 [ $code = 0 ] && ! changed && ! grep -q UNSETTLED <<<"$out" || fail "a key registered by hand was replaced ($code): $out $(cat "$fake/requests")"
+leave_pending
+hold "$(key 0)" 1
+run repair
+[ $code = 0 ] && [ "$(revoked)" = '[false,true,true,false]' ] || fail "a pending key was not settled around the one registered by hand ($code, $(revoked)): $out"
+
+[ "$(stat -c %a "$state/check-session.json.pending")" = 600 ] || fail "the pending keys are readable by others"
 
 echo "a registered key that lacks a scope is not replaced:"
 post /test/new-store > /dev/null
@@ -348,7 +385,7 @@ GATE_DRY_RUN=1 run repair
 [ $code = 0 ] && [ ! -s "$fake/requests" ] || fail "a dry run reached a service ($code): $(cat "$fake/requests")"
 
 echo "nothing secret is printed:"
-grep -qE 'pgk_|bootstrap-secret|[0-9a-f]{64}|private text' "$tmp/all-output" "$tmp/argv" "$tmp"/parallel-* &&
+grep -qE 'pgk_|bootstrap-secret|[0-9a-f]{64}|private text' "$tmp/all-output" "$tmp/argv" "$tmp/killed" "$tmp"/parallel-* &&
     fail "a key, a token or a service's own text was printed or put on a command line"
 [ -s "$tmp/argv" ] || fail "the fixture did not record the helper's command line"
 

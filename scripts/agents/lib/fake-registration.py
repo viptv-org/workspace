@@ -16,16 +16,16 @@ The test drives it with files in <dir>:
   approve     the account that approves the next device code, or "deny"
   refuse-put  the backend refuses to replace a key with this code
   down        the gateway is unavailable for this many backend requests
-  lose        "METHOD PATH connection|proxy done|undone TIMES DOWN": the next TIMES
-              such requests (PATH may be a pattern) are carried out or not, their answer
-              is a closed connection or a proxy's 502, and the gateway is then
-              unavailable for DOWN backend requests
+  lose        "METHOD PATH connection|proxy|blank done|undone TIMES DOWN": the next
+              TIMES such requests (PATH may be a pattern) are carried out or not, their
+              answer is a closed connection, a proxy's 502 or an empty 200, and the
+              gateway is then unavailable for DOWN backend requests
   redirect    this service sends every request on to the plain listener
 POST /test/seed gives the registration a key the gateway takes, with {"scopes": [..]}
 when given; /test/new-store empties the gateway's key store, /test/session prints a
 session for {"account": n}, and /test/hold makes the backend hold the key {"id": ..},
-as a late or a manual change would, and moves the revision by "raise", which is below
-0 for a restored database. Every request is a line in <dir>/requests,
+or for null one the gateway does not know, and moves the revision by "raise", as a
+manual change or a restored database would. Every request is a line in <dir>/requests,
 without its body, and REVOKED-CURRENT is one when the gateway revokes the key the
 backend holds.
 """
@@ -48,7 +48,8 @@ used = {}
 pairings = {}
 home = {"id": "home-id", "name": "Home gateway", "endpoint": "", "namespace": "dev", "priority": 10,
         "enabled": True, "revision": 1, "share_with_all_accounts": False}
-sealed = {"key": "pgk_" + "0" * 64}
+UNKNOWN = "pgk_" + "0" * 64
+sealed = {"key": UNKNOWN}
 
 
 def flag(name):
@@ -129,6 +130,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             (root / "down").write_text(down)
             if how == "proxy":
                 self.answer(502, "a proxy's own page")
+            if how == "blank":
+                self.answer(200, {})
             self.close_connection = True
 
     do_GET = do_POST = do_PUT = do_DELETE = handle_any
@@ -181,8 +184,8 @@ class Backend(Handler):
             keys.clear()
             return 200, {}
         if path == "/test/hold":
-            sealed["key"] = next(secret for secret, record in keys.items() if record["id"] == body["id"])
-            home["revision"] += body.get("raise", 1)
+            sealed["key"] = next(secret for secret, record in [*keys.items(), (UNKNOWN, {"id": None})] if record["id"] == body["id"])
+            home["revision"] += body["raise"]
             return 200, {}
         if path == "/test/session":
             return 200, session(body["account"])
