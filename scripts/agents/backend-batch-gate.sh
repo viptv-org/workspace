@@ -11,9 +11,10 @@
 # refuses while one runs. After a promotion, dev-gateway.sh release brings the
 # dev gateway to playback-gateway main, checks it against the promoted backend
 # and only then updates the dev backend; if that fails main stays promoted and
-# the gate exits 6. GATE_DRY_RUN=1 prints the SHA, the CI verdict and what the
-# dev release would do, without waiting, and stops. GATE_WORKTREE overrides
-# the gate's worktree.
+# the gate exits 6, or 7 when the dev backend was updated but the dev gateway does
+# not take the key registered for it. GATE_DRY_RUN=1 prints the SHA, the CI verdict
+# and what the dev release would do, without waiting, and stops. GATE_WORKTREE
+# overrides the gate's worktree.
 set -o pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
@@ -30,8 +31,12 @@ fi
 gate_lock backend || exit
 export VIPTV_HEAVY_PRIORITY=1
 release_dev() {
-    "$WS_ROOT/scripts/agents/dev-gateway.sh" release "$wt" 8>&- || { echo "DEV HELD ${sha:0:7}: main promoted, dev not updated"; exit 6; }
-    exit 0
+    "$WS_ROOT/scripts/agents/dev-gateway.sh" release "$wt" 8>&-
+    case $? in
+        0) exit 0 ;;
+        3) echo "DEV GATEWAY ${sha:0:7}: main promoted and dev updated, but the registered gateway is refused or unverified"; exit 7 ;;
+        *) echo "DEV HELD ${sha:0:7}: main promoted, dev not updated"; exit 6 ;;
+    esac
 }
 cd "$ORG_ROOT/backend" && git_net fetch -q origin || exit 2
 if [ -d "$wt" ]; then git -C "$wt" checkout -q --detach "origin/$branch" || exit 2

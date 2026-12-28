@@ -8,9 +8,24 @@
 #                                       revision; apply the namespace if it is down
 #   dev-gateway.sh check <backend-dir>  deployed gateway == gateway origin/main,
 #                                       contains the backend's pinned gateway
-#                                       revision, and passes the backend's
+#                                       revision, passes the backend's
 #                                       isolated gateway contract test, run on
-#                                       the dev images' builder (rootless podman)
+#                                       the dev images' builder (rootless podman),
+#                                       and is `registered`
+#   dev-gateway.sh registered           the gateway takes the integration key the
+#                                       live dev backend has registered for it: the
+#                                       path playback uses, which the contract test
+#                                       does not (lib/registered-gateway.py). It
+#                                       asks through a session a person approved
+#                                       once; without one it fails as UNVERIFIED.
+#                                       Both are reached at their HTTPS origins,
+#                                       KMP_HOSTNAME and KMP_GATEWAY_HOSTNAME
+#   dev-gateway.sh repair               a new key for a registration whose key the
+#                                       gateway does not know (gateway_key_rejected),
+#                                       through the backend's gateway API;
+#                                       prints a code to approve from the account
+#                                       that owns the registration when it has no
+#                                       session yet
 #   dev-gateway.sh release <backend-dir>  sync, then build and restart the dev
 #                                       backend from <backend-dir> when the
 #                                       rolled-out gateway contains the backend's
@@ -24,19 +39,23 @@
 #                                       whose revision after the restart is not the
 #                                       tested one. The last line names the deployed
 #                                       commit; a backend main that moved on is
-#                                       named and left to the next gate.
+#                                       named and left to the next gate. The line
+#                                       before says whether the new backend's
+#                                       gateway is `registered`.
 #
-# Exit: 0 ok, 1 build or check failed, 2 setup problem.
+# Exit: 0 ok, 1 build or check failed, 2 setup problem, 3 release updated the dev
+# backend but its registered gateway is refused or unverified.
 # GATE_DRY_RUN=1 fetches and compares but never moves the clone, builds, rolls
 # out or tests an image, and never touches the dev backend.
 #
 # Overrides: DEV_GATEWAY_CHECKOUT (default <org>/playback-gateway),
-# DEV_GATEWAY_STATE (gateway env file `env`, REVISION, logs; default
-# ~/.local/state/viptv-gateway), DEV_GATEWAY_K8S (default k8s-dev.sh next to
-# this script), DEV_GATEWAY_DOCKER (the contract test's docker command, default
-# lib/docker-on-podman.sh, which says where its images go), DEV_BACKEND_KMP (the
-# kmp.sh that builds and restarts the dev backend, default
-# "<org>/.kmp-dev/kmp.sh", whose config.env next to it is the dev config).
+# DEV_GATEWAY_STATE (gateway env file `env`, REVISION, logs, the approved
+# check-session.json; default ~/.local/state/viptv-gateway), DEV_GATEWAY_K8S
+# (default k8s-dev.sh next to this script), DEV_GATEWAY_DOCKER (the contract
+# test's docker command, default lib/docker-on-podman.sh, which says where its
+# images go), DEV_BACKEND_KMP (the kmp.sh that builds and restarts the dev backend,
+# default "<org>/.kmp-dev/kmp.sh", whose config.env next to it is the dev config),
+# DEV_GATEWAY_RETRY_DELAY (seconds between tries when the gateway is unreachable).
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
@@ -45,6 +64,7 @@ checkout=${DEV_GATEWAY_CHECKOUT:-$ORG_ROOT/playback-gateway}
 state=${DEV_GATEWAY_STATE:-$HOME/.local/state/viptv-gateway}
 read -ra k8s <<<"${DEV_GATEWAY_K8S:-$here/k8s-dev.sh}"
 read -ra docker <<<"${DEV_GATEWAY_DOCKER:-$here/lib/docker-on-podman.sh}"
+kmp=${DEV_BACKEND_KMP:-$ORG_ROOT/.kmp-dev/kmp.sh}
 dry=${GATE_DRY_RUN:-}
 export VIPTV_HEAVY_PRIORITY=1
 
@@ -92,7 +112,7 @@ cmd_check() {
     [ -n "$have" ] || { echo "DRIFT: deployed gateway revision unknown ($state/REVISION); run dev-gateway.sh sync"; return 1; }
     want=$(fetch_main) || return 2
     [ "$have" = "$want" ] || { echo "DRIFT: dev gateway runs ${have:0:7}, playback-gateway main is ${want:0:7}"; return 1; }
-    compatible "$backend"
+    compatible "$backend" && registered check
 }
 
 compatible() {
@@ -147,8 +167,30 @@ backend_kmp() {
     echo "$dir/kmp.sh"
 }
 
+registered() {
+    local config name host origins=()
+    config=$(dirname "$(readlink -f "$kmp")")/config.env
+    for name in KMP_HOSTNAME KMP_GATEWAY_HOSTNAME; do
+        host=$(kmp_config "$config" "$name")
+        [ -n "$host" ] || { echo "registered gateway: no $name in $config" >&2; return 2; }
+        origins+=("https://$host")
+    done
+    [ -n "$dry" ] && { echo "dry run: would $1 the dev backend's registered gateway"; return 0; }
+    [ -r "$state/env" ] || { echo "gateway: no env file at $state/env" >&2; return 2; }
+    API_KEY=$(kmp_config "$state/env" API_KEY) python3 -I "$here/lib/registered-gateway.py" "$1" \
+        --backend "${origins[0]}" --gateway "${origins[1]}" --session "$state/check-session.json"
+}
+
+cmd_repair() {
+    local code
+    registered repair
+    code=$?
+    [ $code = 3 ] || return $code
+    registered pair && registered repair
+}
+
 cmd_release() {
-    local backend=${1:?usage: dev-gateway.sh release <backend-dir>} kmp have want tested main moved env deployed
+    local backend=${1:?usage: dev-gateway.sh release <backend-dir>} have want tested main moved env deployed code
     backend_current "$backend" || return
     cmd_sync || return
     tested=$(git -C "$backend" rev-parse HEAD)
@@ -161,7 +203,6 @@ cmd_release() {
             echo "gateway main moved on to ${want:0:7} during the build; the next sync or gate rolls it out"
         fi
     fi
-    kmp=${DEV_BACKEND_KMP:-$ORG_ROOT/.kmp-dev/kmp.sh}
     [ -x "$kmp" ] || { echo "dev backend: no $kmp; skipped"; return 0; }
     [ -n "$dry" ] && { echo "dry run: would build backend ${tested:0:7} and restart the dev backend from it"; return 0; }
     [ "$(git -C "$backend" rev-parse HEAD)" = "$tested" ] ||
@@ -192,14 +233,21 @@ cmd_release() {
     if [ -n "$moved" ] && [ "$moved" != "$tested" ] && git -C "$backend" merge-base --is-ancestor "$tested" "$moved" 2>/dev/null; then
         echo "backend main has moved on to ${moved:0:7}; the next gate deploys it"
     fi
+    registered check
+    code=$?
     echo "dev backend updated to $deployed"
+    [ $code = 0 ] || return 3
 }
 
 mkdir -p "$state" || exit 2
+case "${1:-}" in   # without the sync lock: a release must not wait for a person
+    registered) registered check; exit ;;
+    repair) cmd_repair; exit ;;
+esac
 exec 7>>"$state/.sync.lock" && flock 7
 case "${1:-}" in
     sync) cmd_sync ;;
     check) cmd_check "${2:-}" ;;
     release) cmd_release "${2:-}" ;;
-    *) sed -n '2,39p' "$0"; exit 2 ;;
+    *) sed -n '2,58p' "$0"; exit 2 ;;
 esac
