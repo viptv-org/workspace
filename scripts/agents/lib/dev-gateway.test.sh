@@ -7,14 +7,15 @@
 # podman by default; release refuses a backend clone behind origin/main and
 # updates the dev backend only after a passing check, and does so when main moved
 # on during the build while the rolled-out gateway still fits the backend's pin
-# and contract test; and the backend
-# gate releases the dev instance after every promotion. What they build and test
-# goes first in heavy.sh.
+# and contract test; check and release fail when the gateway refuses the key the
+# backend registered, whatever the contract test says; and the backend
+# gate releases the dev instance after every promotion and tells a held dev backend
+# from a refused registration. What they build and test goes first in heavy.sh.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 script=$here/../dev-gateway.sh
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'kill "$services" 2>/dev/null; rm -rf "$tmp"' EXIT
 failures=0
 fail() { echo "FAIL: $*" >&2; failures=$((failures + 1)); }
 git() { command git -c user.name=t -c user.email=t@example.invalid -c init.defaultBranch=main "$@"; }
@@ -32,7 +33,17 @@ git -C "$tmp/seed" checkout -q main
 
 state=$tmp/state
 mkdir -p "$state" "$tmp/bin"
-echo API_KEY=x > "$state/env"
+echo API_KEY=bootstrap-secret-value > "$state/env"
+fake=$tmp/registration
+mkdir "$fake"
+python3 -I "$here/fake-registration.py" "$fake" &
+services=$!
+for _ in $(seq 100); do [ -s "$fake/gateway-host" ] && break; sleep 0.1; done
+[ -s "$fake/gateway-host" ] || { echo "FAIL: the fake services did not start" >&2; exit 1; }
+export SSL_CERT_FILE=$fake/cert.pem
+post() { curl -sS -X POST "https://$(cat "$fake/backend-host")$1" -d "${2:-}"; }
+post /test/seed > /dev/null
+post /test/session '{"account":2}' > "$state/check-session.json"
 cat > "$tmp/bin/k8s" <<'EOF'
 #!/usr/bin/env bash
 echo "k8s $*" >> "$FAKE_LOG"
@@ -108,6 +119,8 @@ KMP_APP=$tmp/app
 KMP_STATE=$tmp/kmp-state
 KMP_JOBS=8
 KMP_CARGO_TARGET=$tmp/target
+KMP_HOSTNAME=$(cat "$fake/backend-host")
+KMP_GATEWAY_HOSTNAME=$(cat "$fake/gateway-host")
 EOF
 kmp_log=$tmp/kmp-state/kmp.log
 log() { grep -E -- "$@" "$kmp_log" 2>/dev/null; }
@@ -174,6 +187,12 @@ grep -q '^contract sha256:0123456789abcdef0123$' "$FAKE_LOG" ||
     PATH=$tmp/bin:$PATH K8S_DEV_BUILDER=$tmp/bin/podman DEV_GATEWAY_STORE=$tmp/store run check "$backend"
     [ $code = 0 ] && grep -qx 'podman contract sha256:0123456789abcdef0123' "$FAKE_LOG" && ! grep -q sudo "$FAKE_LOG"
 ) || fail "by default the contract test did not run on podman: $(cat "$FAKE_LOG")"
+grep -qx 'registered gateway ok: "Home gateway"' <<<"$out" || fail "check did not ask about the registered key: $out"
+post /test/new-store > /dev/null
+run check "$backend"
+[ $code = 1 ] && grep -q '^gateway contract ok' <<<"$out" && grep -q '^DRIFT: .*integration key.*dev-gateway.sh repair$' <<<"$out" ||
+    fail "a refused registered key passed the check behind a passing contract test ($code): $out"
+post /test/seed > /dev/null
 GATE_DRY_RUN=1 run check "$backend"
 grep -q contract "$FAKE_LOG" && fail "a dry-run check ran the contract test"
 pin "$side"
@@ -196,6 +215,17 @@ grep -q "^kmp build backend KMP_BACKEND=$backend$" "$kmp_log" || fail "the build
 grep -q "^backup update at " "$kmp_log" || fail "release did not back the dev database up before the restart: $(cat "$kmp_log" 2>/dev/null)"
 grep -q "^restarted " "$kmp_log" || fail "release did not restart the dev backend: $(cat "$kmp_log" 2>/dev/null)"
 [ "$(tail -1 <<<"$out")" = "dev backend updated to $(git -C "$backend" rev-parse HEAD)" ] || fail "release did not name the deployed commit last: $out"
+
+echo "release reports a refused registered key and still updates the dev backend:"
+rm -f "$kmp_log"
+post /test/new-store > /dev/null
+run release "$backend"
+[ $code = 3 ] && grep -q '^DRIFT: .*integration key.*dev-gateway.sh repair$' <<<"$out" || fail "release called a refused registered key healthy ($code): $out"
+grep -q "^restarted " "$kmp_log" && [ "$(tail -1 <<<"$out")" = "dev backend updated to $(git -C "$backend" rev-parse HEAD)" ] ||
+    fail "release held the dev backend back for a refused registered key: $out"
+post /test/seed > /dev/null
+run release "$backend"
+[ $code = 0 ] && grep -qx 'registered gateway ok: "Home gateway"' <<<"$out" || fail "release did not recover with an accepted key ($code): $out"
 
 echo "release refuses a backend clone behind origin/main:"
 rm -f "$kmp_log"
@@ -228,6 +258,18 @@ released=$(grep -A1 'promote.sh" backend' "$gate" | grep -c release_dev)
 [ "$promotes" -gt 0 ] && [ "$promotes" = "$released" ] ||
     fail "backend gate promotes $promotes times but releases the dev instance after $released"
 grep -A3 'GATE_DRY_RUN' "$gate" | grep -q 'dev-gateway.sh" release' || fail "the backend gate's dry run skips the dev release"
+
+echo "the backend gate names a held dev backend and a refused registration apart:"
+mkdir -p "$tmp/ws/scripts/agents"
+printf '#!/usr/bin/env bash\nexit "$FAKE_RELEASE"\n' > "$tmp/ws/scripts/agents/dev-gateway.sh"
+chmod +x "$tmp/ws/scripts/agents/dev-gateway.sh"
+sed -n '/^release_dev() {$/,/^}$/p' "$gate" > "$tmp/release-dev"
+for expected in "0 0 " "1 6 DEV HELD 0123456: main promoted, dev not updated" "2 6 DEV HELD 0123456: main promoted, dev not updated" \
+    "3 7 DEV GATEWAY 0123456: main promoted and dev updated, but the registered gateway is refused or unverified"; do
+    read -r released code text <<<"$expected"
+    out=$(FAKE_RELEASE=$released WS_ROOT=$tmp/ws sha=0123456789 wt=$tmp bash -c '. "$1"; release_dev' _ "$tmp/release-dev")
+    [ "$? $out" = "$code $text" ] || fail "the gate answered a release that exited $released with: $out"
+done
 
 echo "release when main moves on during the build:"
 rm -f "$kmp_log" "$tmp/moved"

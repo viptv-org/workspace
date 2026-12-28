@@ -216,8 +216,12 @@ sooner:
   (`DEV HELD`) means `main` is promoted but the dev instance was not updated: its
   `DRIFT` line names the gateway mismatch, so fix the gateway or backend before
   rerunning `dev-gateway.sh release <backend clone>`, which refuses a clone
-  behind `origin/main` and prints the command that fast-forwards it. Only promoted green builds reach devices, except the
-  early `app` dev builds above;
+  behind `origin/main` and prints the command that fast-forwards it. `exit 7`
+  (`DEV GATEWAY`) means the dev backend was updated but gateway playback is broken
+  or unproven: the gateway does not take the key the backend registered for it.
+  `dev-gateway.sh repair` registers a new one; the first time it prints a code that
+  the person whose account owns the registration approves. Only promoted green
+  builds reach devices, except the early `app` dev builds above;
 - **red**: find the culprit PR from the compile error or failing test and
   send the gate's failure output (the failing test, its assertion and stack,
   or the compile error) back to that issue's agent: the same chat if it
