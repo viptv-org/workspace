@@ -16,15 +16,20 @@ The test drives it with files in <dir>:
   approve     the account that approves the next device code, or "deny"
   refuse-put  the backend refuses to replace a key with this code
   down        the gateway is unavailable for this many backend requests
-  lose        "METHOD PATH connection|proxy done|undone DOWN": the next such request
-              is carried out or not, its answer is a closed connection or a proxy's
-              502, and the gateway is then unavailable for DOWN backend requests
+  lose        "METHOD PATH connection|proxy done|undone TIMES DOWN": the next TIMES
+              such requests (PATH may be a pattern) are carried out or not, their answer
+              is a closed connection or a proxy's 502, and the gateway is then
+              unavailable for DOWN backend requests
   redirect    this service sends every request on to the plain listener
 POST /test/seed gives the registration a key the gateway takes, with {"scopes": [..]}
 when given; /test/new-store empties the gateway's key store, /test/session prints a
-session for {"account": n}. Every request is a line in <dir>/requests, without its
-body.
+session for {"account": n}, and /test/hold makes the backend hold the key {"id": ..},
+as a late or a manual change would, and moves the revision by "raise", which is below
+0 for a restored database. Every request is a line in <dir>/requests,
+without its body, and REVOKED-CURRENT is one when the gateway revokes the key the
+backend holds.
 """
+import fnmatch
 import http.server
 import json
 import pathlib
@@ -53,10 +58,14 @@ def flag(name):
 
 def lost(method, path):
     order = flag("lose").split()
-    if order[:2] != [method, path]:
+    if not order or order[0] != method or not fnmatch.fnmatch(path, order[1]):
         return None
-    (root / "lose").unlink()
-    return order[2:]
+    how, done, times, down = order[2:]
+    if times == "1":
+        (root / "lose").unlink()
+    else:
+        (root / "lose").write_text(" ".join([*order[:4], str(int(times) - 1), down]))
+    return how, done, down
 
 
 def issue(spec):
@@ -143,8 +152,12 @@ class Gateway(Handler):
         if self.path == "/v1/keys" and self.command == "POST":
             return 201, issue(body)
         if self.path.startswith("/v1/keys/") and self.command == "DELETE":
-            for record in keys.values():
-                record["revoked"] = record["revoked"] or record["id"] == self.path.rsplit("/", 1)[1]
+            for secret, record in keys.items():
+                if record["id"] == self.path.rsplit("/", 1)[1]:
+                    record["revoked"] = True
+                    if secret == sealed["key"]:
+                        with (root / "requests").open("a") as log:
+                            log.write("REVOKED-CURRENT\n")
             return 200, {}
         return 404, {"error": {"code": "not_found"}}
 
@@ -166,6 +179,10 @@ class Backend(Handler):
             return 200, {}
         if path == "/test/new-store":
             keys.clear()
+            return 200, {}
+        if path == "/test/hold":
+            sealed["key"] = next(secret for secret, record in keys.items() if record["id"] == body["id"])
+            home["revision"] += body.get("raise", 1)
             return 200, {}
         if path == "/test/session":
             return 200, session(body["account"])

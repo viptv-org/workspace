@@ -10,13 +10,15 @@ for that registration when it does not. dev-gateway.sh runs it.
   pair    show a device code and save the session once a person approves it
   repair  issue a key on the gateway and register it with the backend in place of
           one the gateway does not know; the registration keeps its ID, grants and
-          settings. The new key is revoked when the backend says it did not save it,
-          and stays active when that is unknown: the next repair settles it
+          settings. A key it issued is revoked only once it is certain that the backend
+          does not hold it. When lost answers leave that open the keys stay active and
+          the result is UNSETTLED; the next repair registers one more key to settle it
 
 Both URLs are https origins, --gateway the one the registration names; anything else
 is refused before a request, and a redirect is an error. API_KEY in the environment
 is the gateway's bootstrap key. FILE holds the device session "Dev gateway check", which the account that
-approved it can sign out in its device list. No key or token is ever printed.
+approved it can sign out in its device list; FILE.keys the ID of the key last
+registered for certain. No key or token is ever printed.
 
 Exit: 0 accepted, 1 refused or unverified, 2 a service did not answer as expected,
 3 repair needs a person to approve a session (pair).
@@ -123,13 +125,17 @@ def session_lock(args):
         yield
 
 
-def save_session(path, answer):
+def save(path, value):
     staged = f"{path}.new"
     with os.fdopen(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
-        json.dump({"refresh_token": answer["refresh_token"]}, file)
+        json.dump(value, file)
         file.flush()
         os.fsync(file.fileno())
     os.replace(staged, path)
+
+
+def save_session(path, answer):
+    save(path, {"refresh_token": answer["refresh_token"]})
 
 
 def signed_in(args):
@@ -188,6 +194,33 @@ def active_keys(args):
     ]
 
 
+def label_of(gateway):
+    return f"Backend registration {gateway['id']}"
+
+
+def certain_keys(args):
+    try:
+        with open(f"{args.session}.keys") as file:
+            return json.load(file)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+# An accepted check does not say which key was accepted. The backend raises the revision with every key it saves, so a
+# definite answer names the key for as long as the registration has that answer's revision.
+def unused_keys(args, gateway, active):
+    """Of the active keys issued for an accepted registration those the backend does not hold, or None if that is not certain."""
+    issued = [key for key in active if key["spec"]["label"] == label_of(gateway)]
+    certain = certain_keys(args).get(gateway["id"])
+    if certain and certain["revision"] == gateway["revision"]:
+        return [key for key in issued if key["id"] != certain["key"]]
+    return None if issued and len(active) > 1 else []
+
+
+def report_unsettled(gateway):
+    print(f"UNSETTLED: a key issued for \"{gateway['name']}\" is active without certainly being the one the backend uses; {REPAIR}")
+
+
 def check(args):
     try:
         active = active_keys(args)
@@ -211,6 +244,8 @@ def check(args):
     codes = [refusal_of(backend, gateway) for gateway in found]
     for gateway, code in zip(found, codes):
         report(gateway, code)
+        if code is None and unused_keys(args, gateway, active) != []:
+            report_unsettled(gateway)
     return int(any(codes))
 
 
@@ -244,36 +279,65 @@ def revoke(args, gateway, key):
         patiently(gateway_admin(args), "DELETE", f"/v1/keys/{key['id']}")
     except Refused as refusal:
         print(f"{refusal}; the unused key {key['id']} for \"{gateway['name']}\" stays active")
+        return False
+    return True
 
 
-# Call it only for a registration whose saved key the gateway does not know: an active key issued for it is then unused.
 def replace_key(args, backend, gateway):
-    label = f"Backend registration {gateway['id']}"
-    unused = [key for key in active_keys(args) if key["spec"]["label"] == label]
+    """Whether it is certain that the backend holds the new key, or that it does not and the key is revoked."""
     issued = gateway_admin(args)("POST", "/v1/keys", {
-        "label": label,
+        "label": label_of(gateway),
         "namespaces": [gateway["namespace"]],
         "scopes": SCOPES,
         "quotas": QUOTAS,
         "expires_at": None,
     })
-    saved = None
+    # Whatever becomes of the offer, an older answer is no proof after it.
+    certain = {name: record for name, record in certain_keys(args).items() if name != gateway["id"]}
+    save(f"{args.session}.keys", certain)
+    maybe_saved = []
+
+    def offer():
+        try:
+            return backend("PUT", f"/api/gateways/{gateway['id']}", {
+                **{field: gateway[field] for field in ("name", "endpoint", "namespace", "priority")},
+                "integration_key": issued["secret"],
+            })
+        except Refused as refusal:
+            maybe_saved.append(refusal.code not in NOT_SAVED)
+            raise
+
     try:
-        backend("PUT", f"/api/gateways/{gateway['id']}", {
-            **{field: gateway[field] for field in ("name", "endpoint", "namespace", "priority")},
-            "integration_key": issued["secret"],
-        })
-        saved = True
+        answer = patiently(offer)
     except Refused as refusal:
         print(f"{refusal} to the new key for \"{gateway['name']}\"")
-        if refusal.code in NOT_SAVED:
-            saved = False
-    for key in {True: unused, False: [issued["key"]], None: []}[saved]:
-        revoke(args, gateway, key)
+        return not any(maybe_saved) and revoke(args, gateway, issued["key"])
+    save(f"{args.session}.keys", {**certain, gateway["id"]: {"key": issued["key"]["id"], "revision": answer["revision"]}})
+    print(f"registered a new key for \"{gateway['name']}\"")
+    return True
+
+
+def settle(args, backend, gateway):
+    """Whether what an accepted registration does not use is revoked, or None if it is not certain what that is."""
+    active = active_keys(args)
+    latest = next((item for item in registrations(args, backend) if item["id"] == gateway["id"]), None)
+    unused = latest and unused_keys(args, latest, active)
+    return None if unused is None else all([revoke(args, gateway, key) for key in unused])
+
+
+def reconcile(args, backend, gateway):
+    """The refusal of the registration's key, if any, and False if a key it does not certainly use stays active."""
     code = refusal_of(backend, gateway)
-    if code and saved is None:
-        print(f"the backend may have saved the new key for \"{gateway['name']}\", so it stays active; run repair again to settle it")
-    return code
+    if code not in (None, UNKNOWN_KEY):
+        return code, True
+    settled = settle(args, backend, gateway) if code is None else None
+    if settled is None:
+        settled = replace_key(args, backend, gateway)
+        code = refusal_of(backend, gateway)
+        if code is None:
+            settled = settle(args, backend, gateway)
+    # A key that was saved late, after settle looked, shows here.
+    return code or refusal_of(backend, gateway), settled
 
 
 def repair(args):
@@ -283,16 +347,17 @@ def repair(args):
     found = registrations(args, backend)
     failed = False
     for gateway in found:
-        code = refusal_of(backend, gateway)
-        if code == UNKNOWN_KEY and gateway["can_manage"]:
-            code = replace_key(args, backend, gateway)
-            if code is None:
-                print(f"registered a new key for \"{gateway['name']}\"")
-        elif code == UNKNOWN_KEY:
-            found = []
-            break
+        if gateway["can_manage"]:
+            code, settled = reconcile(args, backend, gateway)
+        else:
+            code, settled = refusal_of(backend, gateway), True
+            if code == UNKNOWN_KEY or code is None and unused_keys(args, gateway, active_keys(args)) != []:
+                found = []
+                break
+        if not settled:
+            report_unsettled(gateway)
         report(gateway, code)
-        failed = failed or code is not None
+        failed = failed or code is not None or not settled
     if not found:
         print("the approved account does not own an enabled registration of the dev gateway; signed it out")
         sign_out(args, backend)

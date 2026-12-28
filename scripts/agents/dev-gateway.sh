@@ -25,7 +25,9 @@
 #                                       through the backend's gateway API;
 #                                       prints a code to approve from the account
 #                                       that owns the registration when it has no
-#                                       session yet
+#                                       session yet. After lost answers it also
+#                                       revokes the keys it issued that the backend
+#                                       certainly does not hold (UNSETTLED until then)
 #   dev-gateway.sh release <backend-dir>  sync, then build and restart the dev
 #                                       backend from <backend-dir> when the
 #                                       rolled-out gateway contains the backend's
@@ -39,8 +41,8 @@
 #                                       whose revision after the restart is not the
 #                                       tested one. The last line names the deployed
 #                                       commit; a backend main that moved on is
-#                                       named and left to the next gate. The line
-#                                       before says whether the new backend's
+#                                       named and left to the next gate. The lines
+#                                       before say whether the new backend's
 #                                       gateway is `registered`.
 #
 # Exit: 0 ok, 1 build or check failed, 2 setup problem, 3 release updated the dev
@@ -50,11 +52,12 @@
 #
 # Overrides: DEV_GATEWAY_CHECKOUT (default <org>/playback-gateway),
 # DEV_GATEWAY_STATE (gateway env file `env`, REVISION, logs, the approved
-# check-session.json; default ~/.local/state/viptv-gateway), DEV_GATEWAY_K8S
-# (default k8s-dev.sh next to this script), DEV_GATEWAY_DOCKER (the contract
-# test's docker command, default lib/docker-on-podman.sh, which says where its
-# images go), DEV_BACKEND_KMP (the kmp.sh that builds and restarts the dev backend,
-# default "<org>/.kmp-dev/kmp.sh", whose config.env next to it is the dev config),
+# check-session.json and next to it the ID of the registered key; default
+# ~/.local/state/viptv-gateway), DEV_GATEWAY_K8S (default k8s-dev.sh next to
+# this script), DEV_GATEWAY_DOCKER (the contract test's docker command, default
+# lib/docker-on-podman.sh, which says where its images go), DEV_BACKEND_KMP (the
+# kmp.sh that builds and restarts the dev backend, default
+# "<org>/.kmp-dev/kmp.sh", whose config.env next to it is the dev config),
 # DEV_GATEWAY_RETRY_DELAY (seconds between tries when the gateway is unreachable).
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -249,5 +252,5 @@ case "${1:-}" in
     sync) cmd_sync ;;
     check) cmd_check "${2:-}" ;;
     release) cmd_release "${2:-}" ;;
-    *) sed -n '2,58p' "$0"; exit 2 ;;
+    *) sed -n '2,61p' "$0"; exit 2 ;;
 esac
