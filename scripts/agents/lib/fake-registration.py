@@ -16,10 +16,13 @@ The test drives it with files in <dir>:
   approve     the account that approves the next device code, or "deny"
   refuse-put  the backend refuses to replace a key with this code
   down        the gateway is unavailable for this many backend requests
-  lose        "METHOD PATH connection|proxy|blank done|undone TIMES DOWN": the next
-              TIMES such requests (PATH may be a pattern) are carried out or not, their
-              answer is a closed connection, a proxy's 502 or an empty 200, and the
-              gateway is then unavailable for DOWN backend requests
+  lose        "METHOD PATH HOW done|undone TIMES DOWN": the next TIMES such requests
+              (PATH may be a pattern) are carried out or not, their answer is by HOW a
+              closed connection, a proxy's 502, one that is cut short, a blank 200, a
+              200 about something foreign or a nameless key, and the gateway is then
+              unavailable for DOWN backend requests
+  trap        "fifo|full PATH": the gateway makes the next key, and before it answers a
+              FIFO or a link to /dev/full at PATH
   redirect    this service sends every request on to the plain listener
 POST /test/seed gives the registration a key the gateway takes, with {"scopes": [..]}
 when given; /test/new-store empties the gateway's key store, /test/session prints a
@@ -32,6 +35,7 @@ backend holds.
 import fnmatch
 import http.server
 import json
+import os
 import pathlib
 import secrets
 import ssl
@@ -130,8 +134,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             (root / "down").write_text(down)
             if how == "proxy":
                 self.answer(502, "a proxy's own page")
+            if how == "cut":
+                self.send_response(502)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
             if how == "blank":
                 self.answer(200, {})
+            if how == "foreign":
+                self.answer(200, self.foreign())
+            if how == "nameless":
+                self.answer(201, {"key": {"id": None, "spec": body}, "secret": UNKNOWN})
             self.close_connection = True
 
     do_GET = do_POST = do_PUT = do_DELETE = handle_any
@@ -147,12 +159,21 @@ class Plain(Handler):
 class Gateway(Handler):
     service = "gateway"
 
+    def foreign(self):
+        return {"key": next(iter(keys.values())), "secret": UNKNOWN}
+
     def route(self, token, body):
         if token != "bootstrap-secret-value":
             return 401, {"error": {"code": "unauthorized"}}
         if self.path == "/v1/keys" and self.command == "GET":
             return 200, {"items": list(keys.values())}
         if self.path == "/v1/keys" and self.command == "POST":
+            if len(body["label"]) > 128:
+                return 400, {"error": {"code": "invalid_key_configuration"}}
+            if flag("trap"):
+                kind, path = flag("trap").split()
+                (root / "trap").unlink()
+                os.mkfifo(path) if kind == "fifo" else os.symlink("/dev/full", path)
             return 201, issue(body)
         if self.path.startswith("/v1/keys/") and self.command == "DELETE":
             for secret, record in keys.items():
@@ -167,6 +188,9 @@ class Gateway(Handler):
 
 class Backend(Handler):
     service = "backend"
+
+    def foreign(self):
+        return {**home, "id": "another-id"}
 
     def refused(self, status, code):
         return status, {"error": "private text the script must not print", "error_code": code}

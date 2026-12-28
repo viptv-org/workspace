@@ -13,13 +13,16 @@ for that registration when it does not. dev-gateway.sh runs it.
           settings. A new key the backend certainly did not save is revoked; one whose
           answer was lost stays active and pending, and the result is UNSETTLED. The
           next repair registers one more key, and revokes the pending ones only once
-          the backend has confirmed that key
+          the backend has confirmed that key. A key the gateway issued without the
+          answer getting here was never offered to the backend: the next repair finds
+          it by its label, which is unique and recorded before the request, and
+          revokes it
 
 Both URLs are https origins, --gateway the one the registration names; anything else
 is refused before a request, and a redirect is an error. API_KEY in the environment
 is the gateway's bootstrap key. FILE holds the device session "Dev gateway check",
 which the account that approved it can sign out in its device list; FILE.pending the
-IDs of the pending keys. No key or token is ever printed.
+labels of requested and the IDs of pending keys. No key or token is ever printed.
 
 Exit: 0 accepted, 1 refused or unverified, 2 a service did not answer as expected,
 3 repair needs a person to approve a session (pair).
@@ -31,6 +34,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import sys
 import time
 import urllib.error
@@ -40,6 +44,8 @@ import urllib.request
 REPAIR = "run scripts/agents/dev-gateway.sh repair"
 SCOPES = ["capabilities", "create", "read", "renew", "release"]
 QUOTAS = {"inputs": 64, "outputs": 128, "viewers": 1024}
+# The gateway finishes a request after its client is gone, so a key can appear after a list without it.
+LATE_ISSUE = 3600
 UNKNOWN_KEY = "gateway_key_rejected"
 HINTS = {
     UNKNOWN_KEY: REPAIR,
@@ -95,10 +101,11 @@ class Service:
             request.data = json.dumps(body).encode()
             request.add_header("Content-Type", "application/json")
         try:
-            with OPENER.open(request, timeout=20) as response:
-                raw = response.read()
-        except urllib.error.HTTPError as error:
-            raise Refused(self.name, error.code, error_code(error.code, error.read())) from None
+            try:
+                with OPENER.open(request, timeout=20) as response:
+                    raw = response.read()
+            except urllib.error.HTTPError as error:
+                raise Refused(self.name, error.code, error_code(error.code, error.read())) from None
         except (OSError, http.client.HTTPException):
             raise Refused(self.name, 0, "unreachable") from None
         try:
@@ -133,6 +140,11 @@ def save(path, value):
         file.flush()
         os.fsync(file.fileno())
     os.replace(staged, path)
+    folder = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
 
 
 def save_session(path, answer):
@@ -195,18 +207,33 @@ def active_keys(args):
     ]
 
 
-def pending_keys(args):
+def unsettled_keys(args):
+    """`issuing`: the label of each requested key whose ID is not recorded, with the time; `offered`: pending IDs by registration."""
     try:
         with open(f"{args.session}.pending") as file:
             return json.load(file)
     except FileNotFoundError:
-        return {}
+        return {"issuing": {}, "offered": {}}
+
+
+def save_unsettled(args, issuing, offered):
+    save(f"{args.session}.pending", {"issuing": issuing, "offered": offered})
 
 
 # The backend may hold any of these, whatever its check or revision says: a restored database brings back an older key.
 def in_doubt(args, gateway, active):
-    pending = pending_keys(args).get(gateway["id"], [])
+    pending = unsettled_keys(args)["offered"].get(gateway["id"], [])
     return [key["id"] for key in active if key["id"] in pending]
+
+
+# The backend never got any of these: a key is offered only after its ID has replaced its label in the record.
+def never_offered(args, active):
+    issuing = unsettled_keys(args)["issuing"]
+    return [key for key in active if key["spec"]["label"] in issuing]
+
+
+def report_never_offered():
+    print(f"UNSETTLED: the dev gateway may hold a new key that was never offered to the backend; {REPAIR}")
 
 
 def report_unsettled(gateway):
@@ -238,6 +265,8 @@ def check(args):
         report(gateway, code)
         if code is None and in_doubt(args, gateway, active):
             report_unsettled(gateway)
+    if never_offered(args, active):
+        report_never_offered()
     return int(any(codes))
 
 
@@ -266,38 +295,70 @@ def pair(args):
     return 1
 
 
-def revoke(args, gateway, key):
+def revoke(args, key):
     try:
         patiently(gateway_admin(args), "DELETE", f"/v1/keys/{key}")
     except Refused as refusal:
-        print(f"{refusal}; the unused key {key} for \"{gateway['name']}\" stays active")
+        print(f"{refusal}; the unused key {key} stays active")
         return False
     return True
+
+
+def revoke_never_offered(args):
+    """Whether no key that was never offered is left active."""
+    issuing = unsettled_keys(args)["issuing"]
+    if not issuing:
+        return True
+    left = {key["spec"]["label"] for key in never_offered(args, active_keys(args)) if not revoke(args, key["id"])}
+    recent = time.time() - LATE_ISSUE
+    save_unsettled(args, {label: at for label, at in issuing.items() if label in left or at > recent}, unsettled_keys(args)["offered"])
+    if left:
+        report_never_offered()
+    return not left
+
+
+def issue_key(args, gateway, before):
+    """The ID and the secret of a new key, whose ID is recorded with the pending ones in before."""
+    record = unsettled_keys(args)
+    label = f"Backend registration {gateway['id']} {secrets.token_hex(16)}"
+    save_unsettled(args, {**record["issuing"], label: int(time.time())}, record["offered"])
+    admin = gateway_admin(args)
+    try:
+        answer = admin("POST", "/v1/keys", {
+            "label": label,
+            "namespaces": [gateway["namespace"]],
+            "scopes": SCOPES,
+            "quotas": QUOTAS,
+            "expires_at": None,
+        })
+        try:
+            key, secret, answered = answer["key"]["id"], answer["secret"], answer["key"]["spec"]["label"]
+        except (KeyError, TypeError):
+            key = None
+        if not isinstance(key, str) or answered != label:
+            raise Refused(admin.name, 0, "invalid_answer")
+        save_unsettled(args, record["issuing"], {**record["offered"], gateway["id"]: [*before, key]})
+    except (Refused, OSError):
+        report_never_offered()
+        raise
+    return key, secret
 
 
 def replace_key(args, backend, gateway, before):
     """Whether no key is pending after the offer of a new one; before are those pending until then."""
     def leave_pending(keys):
-        save(f"{args.session}.pending", {**pending_keys(args), gateway["id"]: keys})
+        record = unsettled_keys(args)
+        save_unsettled(args, record["issuing"], {**record["offered"], gateway["id"]: keys})
         return not keys
 
-    issued = gateway_admin(args)("POST", "/v1/keys", {
-        "label": f"Backend registration {gateway['id']}",
-        "namespaces": [gateway["namespace"]],
-        "scopes": SCOPES,
-        "quotas": QUOTAS,
-        "expires_at": None,
-    })
-    new = issued["key"]["id"]
-    # Saved before the offer: a run that dies during it leaves a key the backend may hold.
-    leave_pending([*before, new])
+    new, secret = issue_key(args, gateway, before)
     maybe_saved = []
 
     def offer():
         try:
             answer = backend("PUT", f"/api/gateways/{gateway['id']}", {
                 **{field: gateway[field] for field in ("name", "endpoint", "namespace", "priority")},
-                "integration_key": issued["secret"],
+                "integration_key": secret,
             })
             if not isinstance(answer, dict) or answer.get("id") != gateway["id"]:
                 raise Refused(backend.name, 0, "invalid_answer")
@@ -309,9 +370,9 @@ def replace_key(args, backend, gateway, before):
         patiently(offer)
     except Refused as refusal:
         print(f"{refusal} to the new key for \"{gateway['name']}\"")
-        return not any(maybe_saved) and revoke(args, gateway, new) and leave_pending(before)
+        return not any(maybe_saved) and revoke(args, new) and leave_pending(before)
     print(f"registered a new key for \"{gateway['name']}\"")
-    still_active = [key for key in before if not revoke(args, gateway, key)]
+    still_active = [key for key in before if not revoke(args, key)]
     # What is still active takes another new key to settle, which then replaces this one.
     return leave_pending([*still_active, new] if still_active else [])
 
@@ -329,6 +390,7 @@ def reconcile(args, backend, gateway):
 
 
 def repair(args):
+    tidy = revoke_never_offered(args)
     backend = signed_in(args)
     if not backend:
         return 3
@@ -350,7 +412,7 @@ def repair(args):
         print("the approved account does not own an enabled registration of the dev gateway; signed it out")
         sign_out(args, backend)
         return 3
-    return int(failed)
+    return int(failed or not tidy)
 
 
 def main():
@@ -369,7 +431,9 @@ def main():
             return {"check": check, "repair": repair}[args.command](args)
     except Refused as refusal:
         print(f"registered gateway: {refusal}", file=sys.stderr)
-        return 2
+    except OSError as error:
+        print(f"registered gateway: cannot save {args.session} or its record: {error.strerror}", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

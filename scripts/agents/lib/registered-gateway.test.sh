@@ -8,7 +8,8 @@
 # revoked when the backend says it did not save it and stays pending when that is
 # unknown; pending keys are revoked only after the backend confirmed a newer one in
 # the same repair, whatever a restored database holds, and a key issued by hand never
-# is, whatever its label; the session survives overlapping checks and a lost answer;
+# is, whatever its label; a key whose issuance got lost is found by the marker saved
+# before it and revoked; the session survives overlapping checks and a lost answer;
 # credentials go to the configured HTTPS origins only, never after a redirect, over
 # plain HTTP or to an untrusted certificate; and no key or token reaches the output or
 # a command line.
@@ -53,9 +54,23 @@ ids() { admin GET "" | jq -c "[.items[$1][].id]"; }
 key() { admin GET "" | jq -r ".items[$1].id"; }
 pending() {
     grep -qE 'pgk_|[0-9a-f]{64}' "$state/check-session.json.pending" && echo "a secret"
-    jq -c '."home-id"' "$state/check-session.json.pending"
+    jq -c '.offered."home-id"' "$state/check-session.json.pending"
+}
+fresh() { post /test/new-store > /dev/null; rm -f "$state/check-session.json.pending"; }
+issuing() { jq '.issuing | length' "$state/check-session.json.pending"; }
+age() { jq --argjson by "$1" '.issuing |= map_values(. - $by)' "$state/check-session.json.pending" > "$tmp/aged" && cp "$tmp/aged" "$state/check-session.json.pending"; }
+# killed_repair <request>: a repair that is killed while it hangs after that request.
+killed_repair() {
+    : > "$fake/requests"
+    DEV_GATEWAY_RETRY_DELAY=60 API_KEY=bootstrap-secret-value python3 -I "$here/registered-gateway.py" repair --backend "$backend" --gateway "$gateway" --session "$state/check-session.json" >> "$tmp/all-output" 2>&1 &
+    local pid=$!
+    for _ in $(seq 100); do grep -q "$1" "$fake/requests" && break; sleep 0.1; done
+    sleep 0.3
+    kill -9 "$pid" || fail "the repair to kill ended on its own: $(tail -3 "$tmp/all-output")"
+    wait "$pid" 2>/dev/null
 }
 unsettled='^UNSETTLED: .*"Home gateway".*dev-gateway.sh repair$'
+orphan='^UNSETTLED: .*never offered.*dev-gateway.sh repair$'
 asked() { grep -c -- "$1" "$fake/requests"; }
 admin() { curl -sS -X "$1" -H 'Authorization: Bearer bootstrap-secret-value' "$gateway/v1/keys$2" ${3:+-d "$3"}; }
 revoked() { admin GET "" | jq -c '[.items[].revoked]'; }
@@ -161,7 +176,7 @@ for answer in "gateway_already_configured [true]" "gateway_unavailable [true]" "
 done
 rm "$fake/refuse-put"
 
-for how in connection proxy blank; do
+for how in connection proxy cut blank foreign; do
     echo "a saved key whose answer is lost ($how) survives an unreachable gateway:"
     post /test/new-store > /dev/null
     lose PUT /api/gateways/home-id "$how" done 1 99
@@ -202,7 +217,8 @@ for lost in 1 2 3; do
         [ "$(revoked)" = "[false,$kept]" ] || fail "a key was revoked without a definite answer: $(revoked)"
         [ "$(pending)" = "$(ids 1:)" ] || fail "the pending keys are $(pending), not the issued $(ids 1:)"
     done
-    [ "$(admin GET "" | jq '[.items[].spec.label] | unique | length')" = 1 ] || fail "the key issued by hand does not carry the script's label"
+    [ "$(admin GET "" | jq -c '[.items[].spec.label | test("^Backend registration home-id [0-9a-f]{32}$")] | unique')" = '[false,true]' ] &&
+        [ "$(admin GET "" | jq '[.items[].spec.label] | unique | length')" = $((lost + 2)) ] || fail "the issued keys do not carry a marker of their own"
     run registered
     [ $code = 0 ] && grep -qx 'registered gateway ok: "Home gateway"' <<<"$out" && grep -q "$unsettled" <<<"$out" && ! changed ||
         fail "the check did not name the leftover keys next to an accepted one ($code): $out"
@@ -278,21 +294,120 @@ run repair
 echo "a repair that dies before the answer leaves its key pending:"
 post /test/new-store > /dev/null
 lose PUT /api/gateways/home-id connection done 99 0
-: > "$fake/requests"
-DEV_GATEWAY_RETRY_DELAY=60 API_KEY=bootstrap-secret-value python3 -I "$here/registered-gateway.py" repair --backend "$backend" --gateway "$gateway" --session "$state/check-session.json" > "$tmp/killed" 2>&1 &
-killed=$!
-for _ in $(seq 100); do grep -q PUT "$fake/requests" && break; sleep 0.1; done
-kill -9 "$killed" && wait "$killed" 2>/dev/null
+killed_repair PUT
 rm -f "$fake/lose"
-[ "$(revoked)" = '[false]' ] && [ "$(pending)" = "$(ids 0:)" ] || fail "the key of a killed repair is not pending: $(pending), $(revoked), $(cat "$tmp/killed")"
+[ "$(revoked)" = '[false]' ] && [ "$(pending)" = "$(ids 0:)" ] || fail "the key of a killed repair is not pending: $(pending), $(revoked)"
 run repair
 [ $code = 0 ] && [ "$(revoked)" = '[true,false]' ] || fail "the key of a killed repair was not settled ($code, $(revoked)): $out"
+
+for how in connection proxy cut blank foreign nameless; do
+    echo "an issued key whose answer is lost ($how) is revoked by the next repair:"
+    fresh
+    by_hand > /dev/null
+    lose POST /v1/keys "$how" done 1 0
+    run repair
+    [ $code = 2 ] && grep -q "$orphan" <<<"$out" && [ "$(asked 'PUT\|DELETE')" = 0 ] && [ "$(revoked)" = '[false,false]' ] && [ "$(issuing)" = 1 ] ||
+        fail "a lost answer to the request for a key was not left to the next repair ($code, $(revoked), $(issuing) markers): $out"
+    run registered
+    [ $code = 1 ] && grep -q '^DRIFT: .*(gateway_key_rejected)' <<<"$out" && grep -q "$orphan" <<<"$out" && ! changed || fail "the check did not name a key without a record ($code): $out"
+    run repair
+    [ $code = 0 ] && [ "$(revoked)" = '[false,true,false]' ] && [ "$(asked PUT)" = 1 ] && [ "$(pending)" = '[]' ] ||
+        fail "the next repair did not revoke the key nobody received ($code, $(revoked), $(pending)): $out"
+done
+
+echo "a repair that dies between the issued key and its record:"
+fresh
+by_hand > /dev/null
+echo "fifo $state/check-session.json.pending.new" > "$fake/trap"
+killed_repair '^gateway POST'
+[ -p "$state/check-session.json.pending.new" ] && rm "$state/check-session.json.pending.new" || fail "the killed repair was not about to record the key's ID"
+[ "$(revoked)" = '[false,false]' ] && [ "$(issuing)" = 1 ] && [ "$(asked PUT)" = 0 ] || fail "a killed repair left a key without its marker ($(revoked), $(issuing) markers): $(cat "$fake/requests")"
+run repair
+[ $code = 0 ] && [ "$(revoked)" = '[false,true,false]' ] || fail "the key of a killed repair was not revoked ($code, $(revoked)): $out"
+
+echo "a key whose ID cannot be recorded is not offered:"
+fresh
+echo "full $state/check-session.json.pending.new" > "$fake/trap"
+run repair
+[ $code = 2 ] && grep -q "$orphan" <<<"$out" && grep -q 'No space left' <<<"$out" && [ "$(asked PUT)" = 0 ] && [ "$(revoked)" = '[false]' ] || fail "a key was offered without a record ($code, $(revoked)): $out"
+rm "$state/check-session.json.pending.new"
+run repair
+[ $code = 0 ] && [ "$(revoked)" = '[true,false]' ] || fail "the key without a record was not revoked ($code, $(revoked)): $out"
+
+for device in full null; do
+    echo "a marker that cannot be saved (/dev/$device) sends no request for a key:"
+    fresh
+    ln -s "/dev/$device" "$state/check-session.json.pending.new"
+    run repair
+    [ $code = 2 ] && grep -q '^registered gateway: cannot save' <<<"$out" && ! changed && [ "$(revoked)" = '[]' ] || fail "a key was asked for without a saved marker ($code, $(revoked)): $out"
+    [ ! -L "$state/check-session.json.pending" ] || fail "a state that was not synced replaced the last one"
+    rm -f "$state/check-session.json.pending.new"
+done
+
+echo "a request that is carried out after its repair gave up is found by its marker:"
+fresh
+lose POST /v1/keys connection undone 1 0
+run repair
+[ $code = 2 ] && [ "$(revoked)" = '[]' ] && [ "$(issuing)" = 1 ] || fail "a request without an answer left no marker ($code): $out"
+marker=$(jq -r '.issuing | keys[]' "$state/check-session.json.pending")
+run repair
+[ $code = 0 ] && [ "$(revoked)" = '[false]' ] && [ "$(issuing)" = 1 ] || fail "a fresh marker without a key was in the way or gone ($code, $(revoked), $(issuing) markers): $out"
+by_hand > /dev/null
+for command in registered repair; do
+    run "$command"
+    [ $code = 0 ] && [ "$out" = 'registered gateway ok: "Home gateway"' ] && ! changed || fail "$command did not ignore a marker without a key ($code): $out"
+done
+admin POST "" "$(jq -nc --arg label "$marker" '{label:$label,namespaces:["dev"],scopes:["read"],expires_at:null}')" > /dev/null
+run registered
+[ $code = 0 ] && grep -q "$orphan" <<<"$out" && ! changed || fail "the check did more or less than warn about a late key ($code): $out"
+lose DELETE '/v1/keys/*' connection undone 6 0
+run repair
+[ $code = 1 ] && grep -q 'stays active' <<<"$out" && grep -q "$orphan" <<<"$out" && [ "$(revoked)" = '[false,false,false]' ] || fail "a late key that could not be revoked was not reported ($code, $(revoked)): $out"
+age 3700
+lose DELETE '/v1/keys/*' connection undone 6 0
+run repair
+[ $code = 1 ] && [ "$(issuing)" = 1 ] || fail "the marker of an active key was dropped for its age ($code, $(issuing) markers): $out"
+run repair
+[ $code = 0 ] && [ "$(revoked)" = '[false,false,true]' ] && [ "$(asked 'PUT\|gateway POST')" = 0 ] && [ "$(issuing)" = 0 ] ||
+    fail "a late key was not revoked on its own ($code, $(revoked), $(issuing) markers): $(cat "$fake/requests")"
+
+echo "a marker without a key goes after an hour:"
+lose POST /v1/keys connection undone 1 0
+fresh
+run repair
+for hour in "3500 1" "200 0"; do
+    age "${hour% *}"
+    run repair
+    [ $code = 0 ] && [ "$(revoked)" = '[false]' ] && [ "$(issuing)" = "${hour#* }" ] || fail "a marker aged by ${hour% *} more seconds: $(issuing) left ($code, $(revoked)): $out"
+done
+
+echo "the marker is on disk before the key is issued, and the key's ID before it is offered:"
+fresh
+cat > "$tmp/trace.py" <<'PY'
+import os, runpy, stat, sys, urllib.request
+trace = open(sys.argv[1], "w")
+def traced(owner, name, line):
+    real = getattr(owner, name)
+    def call(*args, **more):
+        print(line(*args), file=trace)
+        return real(*args, **more)
+    setattr(owner, name, call)
+traced(os, "fsync", lambda fd: "sync-folder" if stat.S_ISDIR(os.fstat(fd).st_mode) else "sync-file")
+traced(os, "replace", lambda _, path: os.path.basename(path))
+traced(urllib.request.OpenerDirector, "open", lambda _, request, *rest: request.get_method() + urllib.parse.urlsplit(request.full_url).path)
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+PY
+API_KEY=bootstrap-secret-value python3 -I "$tmp/trace.py" "$tmp/trace" "$here/registered-gateway.py" repair --backend "$backend" --gateway "$gateway" --session "$state/check-session.json" >> "$tmp/all-output" 2>&1 ||
+    fail "the traced repair failed: $(tail -3 "$tmp/all-output")"
+saved="sync-file check-session.json.pending sync-folder"
+tr '\n' ' ' < "$tmp/trace" | grep -q " $saved POST/v1/keys $saved PUT/api/gateways/home-id " || fail "a request went out before the state it depends on was on disk: $(cat "$tmp/trace")"
 
 echo "a key issued by hand with the script's label is never revoked:"
 by_hand > /dev/null
 run repair
 [ $code = 0 ] && ! changed && ! grep -q UNSETTLED <<<"$out" || fail "a key issued by hand next to the registered one was touched ($code): $out $(cat "$fake/requests")"
-hold "$(key 2)" 1
+hold "$(key 1)" 1
 run repair
 [ $code = 0 ] && ! changed && ! grep -q UNSETTLED <<<"$out" || fail "a key registered by hand was replaced ($code): $out $(cat "$fake/requests")"
 leave_pending
@@ -385,8 +500,8 @@ GATE_DRY_RUN=1 run repair
 [ $code = 0 ] && [ ! -s "$fake/requests" ] || fail "a dry run reached a service ($code): $(cat "$fake/requests")"
 
 echo "nothing secret is printed:"
-grep -qE 'pgk_|bootstrap-secret|[0-9a-f]{64}|private text' "$tmp/all-output" "$tmp/argv" "$tmp/killed" "$tmp"/parallel-* &&
-    fail "a key, a token or a service's own text was printed or put on a command line"
+grep -qE 'pgk_|bootstrap-secret|registration home-id|[0-9a-f]{64}|private text' "$tmp/all-output" "$tmp/argv" "$tmp"/parallel-* &&
+    fail "a key, a marker, a token or a service's own text was printed or put on a command line"
 [ -s "$tmp/argv" ] || fail "the fixture did not record the helper's command line"
 
 [ "$failures" = 0 ] || exit 1
