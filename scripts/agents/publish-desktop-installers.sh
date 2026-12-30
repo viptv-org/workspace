@@ -1,13 +1,8 @@
 #!/usr/bin/env bash
-# Publish the Windows and Mac installers that the app's platform-builds.yml built
-# from main as the dev instance's desktop update feeds, windows-x64 and
-# macos-arm64 (app docs/APP_UPDATES.md). deploy/systemd/viptv-desktop-installers.timer
-# runs it every 10 minutes.
-#
+# Publish the native Windows MSI from the newest verified main build to the dev update feed.
 #   publish-desktop-installers.sh [--dry-run]
 #
-# Each feed gets the highest main version whose own job succeeded in a push run,
-# whatever the other platform did. Nothing at or below the published version is
+# Only a successful Windows build can advance the feed. Nothing at or below the published version is
 # downloaded. An installer whose packaged version is not its commit's is refused:
 # installed, it would be offered the same update forever. A refused version is kept
 # in $KMP_STATE/desktop-installers/<slug>.refused and waits for a newer build.
@@ -31,7 +26,7 @@ esac
 repo=viptv-org/app
 app=$ORG_ROOT/app
 refusals=$KMP_STATE/desktop-installers
-feeds=("windows-x64 msi windows-latest" "macos-arm64 dmg macos-15")
+slug=windows-x64 os=windows-latest
 
 if [ -z "$dry" ]; then
     exec 9>"$KMP_STATE/.desktop-installers.lock" || exit 2
@@ -75,25 +70,25 @@ option() { tr -d '\r' < "$box/VIPTV.cfg" | sed -n "s/^java-options=-Dviptv\.vers
 
 # Leaves the installer in $box and its version in $name, or says why it must not be published.
 check_installer() {
-    local members installer config packaged
+    local members config packaged
     members=$(unzip -Z1 "$box/artifact.zip" 2>/dev/null)
-    installer=$(grep -xE "$kind/VIPTV-[0-9.]+\.$kind" <<< "$members")
-    config=$(grep -xE 'app/VIPTV(/app|\.app/Contents/app)/VIPTV\.cfg' <<< "$members")
+    installer=$(grep -xE 'viptv-desktop-native-windows-x64-0\.1\.[0-9]+\+[[:xdigit:]]{7,40}\.msi' <<< "$members")
+    config=$(grep -xF 'VIPTV.cfg' <<< "$members")
     [ "$(grep -c . <<< "$installer")" = 1 ] && [ "$(grep -c . <<< "$config")" = 1 ] ||
-        { refusal="the artifact does not hold one installer and one app"; return 0; }
+        { refusal="the artifact does not hold one native MSI and one build config"; return 0; }
     unzip -p "$box/artifact.zip" "$config" > "$box/VIPTV.cfg" || return 1
     packaged=$(option code) name=$(option name)
     if [ "$packaged" != "$code" ] || [ "${name%+*}" != "0.1.$((code - 1000))" ] || [ "${sha#"${name##*+}"}" = "$sha" ]; then
         refusal="the app says it is ${packaged:-unversioned} (${name:-no name}), its commit ${sha:0:7} is $code"
         return 0
     fi
-    [[ $installer = *".$((code - 1000)).$kind" ]] ||
+    [[ $installer = "viptv-desktop-native-windows-x64-$name.msi" ]] ||
         { refusal="$installer does not carry the version of its commit ${sha:0:7}, $code"; return 0; }
-    unzip -p "$box/artifact.zip" "$installer" > "$box/installer.$kind"
+    unzip -p "$box/artifact.zip" "$installer" > "$box/$installer"
 }
 
 publish_build() {
-    local box=$work/$slug name= refusal= id digest
+    local box=$work/$slug name= installer= refusal= id digest
     read -r id digest <<< "$artifact"
     mkdir -p "$box/tool" || return 1
     git -C "$app" show "$sha:tools/publish_desktop_update.py" > "$box/tool/publish_desktop_update.py" ||
@@ -110,13 +105,13 @@ publish_build() {
         return 1
     fi
     if [ -n "$dry" ]; then
-        note "would publish $name ($code, $(($(stat -c %s "$box/installer.$kind") / 1000000)) MB) from run $run over $(desktop_feed_code "$slug")"
+        note "would publish $name ($code, $(($(stat -c %s "$box/$installer") / 1000000)) MB) from run $run over $(desktop_feed_code "$slug")"
         return 0
     fi
     (
         desktop_feed_lock && published=$(desktop_feed_code "$slug") || exit 1
         [ "$code" -gt "$published" ] || exit 0
-        desktop_feed_publish "$box/tool/publish_desktop_update.py" "$box/installer.$kind" "$slug" \
+        desktop_feed_publish "$box/tool/publish_desktop_update.py" "$box/$installer" "$slug" \
             --version-code "$code" --version-name "$name" > /dev/null || exit 1
         note "published $name from run $run"
     ) || { note "could not publish $name from run $run"; return 1; }
@@ -146,9 +141,5 @@ if [ -z "$dry" ] && desktop_feed_unsent; then
 fi
 list=$(main_builds) || { echo "could not list the platform builds of main"; exit 1; }
 mapfile -t builds < <(grep . <<< "$list")
-for feed in "${feeds[@]}"; do
-    read -r slug kind os <<< "$feed"
-    publish_newest || failed=1
-    rm -rf "${work:?}/$slug"
-done
+publish_newest || failed=1
 exit "$failed"
