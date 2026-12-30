@@ -220,6 +220,18 @@ publish
 expect 10
 [ "$(downloads)" = 0 ] || fail "downloaded the late Mac JVM build"
 
+begin "a previously published Mac version stays available"
+mac=$state/web/updates/desktop/macos-arm64
+mkdir -p "$mac"
+printf 'old disk image' > "$mac/viptv-1007.dmg"
+digest=$(sha256sum "$mac/viptv-1007.dmg" | cut -d' ' -f1)
+jq -n --arg digest "$digest" '{version_code:1007,version_name:"0.1.7+abcdef0",kind:"dmg",
+    url:"https://kmp.test.invalid/updates/desktop/macos-arm64/viptv-1007.dmg",sha256:$digest}' > "$mac/update.json"
+build 101 11 success success
+publish
+[ "$code" = 0 ] || fail "exit $code"
+[ "$(served macos-arm64)" = "1007 0.1.7+abcdef0 dmg" ] || fail "lost the existing Mac feed"
+
 begin "Windows JVM release"
 LEGACY=1 build 100 10 success success
 publish

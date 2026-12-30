@@ -1,18 +1,4 @@
 #!/usr/bin/env bash
-# Publish the native Windows MSI from the newest verified main build to the dev update feed.
-#   publish-desktop-installers.sh [--dry-run]
-#
-# Only a successful Windows build can advance the feed. Nothing at or below the published version is
-# downloaded. An installer whose packaged version is not its commit's is refused:
-# installed, it would be offered the same update forever. A refused version is kept
-# in $KMP_STATE/desktop-installers/<slug>.refused and waits for a newer build.
-# A second copy exits at once. Silent when there is nothing to do.
-#
-# --dry-run downloads and checks the installers, prints what it would publish and
-# changes nothing.
-#
-# Exit: 0 done or nothing to do, 1 a refusal or a failure; failures are retried by
-# the next run, 2 setup problem.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
