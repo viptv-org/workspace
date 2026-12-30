@@ -399,25 +399,54 @@ expect none
 grep -q 'windows-x64: would publish 0.1.11+' "$tmp/out" || fail "did not name the Windows build"
 ! grep -q test.invalid "$tmp/out" || fail "printed the server's address"
 
-begin "Linux image"
+begin "Linux native image"
 checkout=$tmp/checkout
 git clone -q "$tmp/app.git" "$checkout"
-cat > "$checkout/gradlew" <<'SH'
+cat > "$checkout/tools/build_linux_mpv_runtime.py" <<'PY'
+import pathlib, sys
+if '--print-cache-key' in sys.argv:
+    print('linux-mpv-runtime-test')
+else:
+    out = pathlib.Path(sys.argv[sys.argv.index('--output') + 1])
+    out.mkdir()
+    (out / 'manifest.json').write_text('{}')
+PY
+printf 'import sys\n' > "$checkout/tools/verify_linux_mpv_runtime.py"
+cat > "$checkout/tools/verify_desktop.py" <<'PY'
+import os, sys
+sys.exit(int(os.getenv("VERIFY_FAIL", "0")))
+PY
+jdk=$state/portable/graalvm-25.0.4-linux-x64-76007c309f82
+mkdir -p "$jdk/bin" "$jdk/lib"
+printf '#!/bin/sh\n' > "$jdk/bin/native-image"
+chmod +x "$jdk/bin/native-image"
+printf 'GRAALVM_VERSION="25.0.4"\n' > "$jdk/release"
+printf 'AWT' > "$jdk/lib/libjawt.so"
+cat > "$checkout/tools/build_desktop_native_image.sh" <<'SH'
 #!/usr/bin/env bash
+set -eu
+test -x "$GRAALVM_HOME/bin/native-image"
+test -d "$VIPTV_MPV_RUNTIME_DIR"
 printf '%s\n' "$@" > gradle-args
-image=composeApp/build/compose/binaries/main/app/VIPTV
+image=composeApp/build/native-image
 mkdir -p "$image/bin" "$image/lib/app"
 printf '#!/bin/sh\n' > "$image/bin/VIPTV" && chmod +x "$image/bin/VIPTV"
-printf 'java-options=-Dviptv.version.code=1022\njava-options=-Dviptv.version.name=0.1.22+abcdef0\n' > "$image/lib/app/VIPTV.cfg"
+printf '[JavaOptions]\njava-options=-Dviptv.version.code=1022\njava-options=-Dviptv.version.name=0.1.22+%s\n' "$(git rev-parse --short=7 HEAD)" > "$image/lib/app/VIPTV.cfg"
 SH
-chmod +x "$checkout/gradlew"
+VERIFY_FAIL=1 "$agents/publish-desktop-update.sh" "$checkout" > "$tmp/out" 2>&1 && fail "an unverified app passed"
+[ "$(served linux-x64)" = none ] || fail "published a failed build"
 "$agents/publish-desktop-update.sh" "$checkout" > "$tmp/out" 2>&1 || fail "exit $?"
-[ "$(served linux-x64)" = "1022 0.1.22+abcdef0 archive" ] || fail "Linux serves '$(served linux-x64)'"
+[ "$(served linux-x64)" = "1022 0.1.22+$(sha_of 22 | cut -c1-7) archive" ] || fail "Linux serves '$(served linux-x64)'"
 grep -Eq '^-Pviptv\.updateFallback=https://[^/{]+/updates/desktop/\{slug\}/update\.json$' "$checkout/gradle-args" ||
     fail "the build got no update address of its own"
 tail -1 "$tmp/out" | grep -q '^published ' || fail "the last line does not name the published build"
+rm "$state/web/updates/desktop/linux-x64/update.json"
 touch "$tmp/put-fails"
 "$agents/publish-desktop-update.sh" "$checkout" > "$tmp/out" 2>&1 && fail "a failed upload passed"
+rm "$tmp/put-fails"
+echo '{"version_code":1023}' > "$state/web/updates/desktop/linux-x64/update.json"
+"$agents/publish-desktop-update.sh" "$checkout" > "$tmp/out" 2>&1 || fail "an older build failed"
+[ "$(jq .version_code "$state/web/updates/desktop/linux-x64/update.json")" = 1023 ] || fail "Linux feed went backwards"
 }
 
 "lane_$1"
