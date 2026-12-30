@@ -99,32 +99,24 @@ its `native-prep` job installs `libdbus-1-dev` and Go `1.25.11`, and its
 `desktop-test` job installs `libmpv2`, `mpv` and `patchelf` and runs against the
 natives `native-prep` uploads. The runner image supplies `libGL.so.1`.
 
-### The Linux desktop update feed
+### Desktop updates
 
-`scripts/agents/app-batch-gate.sh` publishes the desktop feed through
-`scripts/agents/publish-desktop-update.sh`, which packages the app's portable
-libmpv runtime and a pinned Temurin 21 JDK instead of the host's. Neither the
-host's `libmpv2`/`mpv`/`patchelf` nor its JDK reach the published image.
+The app gate calls `scripts/agents/publish-desktop-update.sh` in its build slot.
+Gradle needs JDK 21. GraalVM Native Image uses the app's baseline Linux x64
+compiler container and about 8 GiB of available memory. Docker must be
+available to the gate. The gate
+caches the portable mpv runtime and checksum-pinned GraalVM under
+`$KMP_STATE/portable` (`VIPTV_PORTABLE_STORE` overrides it). It verifies the
+native launcher, version, engine, torrent worker and playback before publishing
+the `linux-x64` archive.
 
-Both inputs live in `$KMP_STATE/portable` (`VIPTV_PORTABLE_STORE` overrides it),
-keyed on what the app build reads and verified with the app's own tools before
-use: 34 MiB per runtime, 350 MiB per JDK, newest three kept. A new
-`tools/linux-mpv` recipe builds the runtime in Docker (about 20 minutes at
-`JOBS=4`) and an empty store downloads the JDK (208 MiB); a store hit adds about
-40 seconds to the gate, `tools/verify_desktop.py` alone 31 of them. The image
-must pass that verification or the script publishes nothing.
-
-### The Windows and Mac desktop update feeds
-
-`scripts/agents/publish-desktop-installers.sh` publishes the MSI and DMG that the
-app's `platform-builds.yml` built from `main`, each on its own, to `windows-x64`
-and `macos-arm64`. The systemd --user timer in
-`deploy/systemd/viptv-desktop-installers.timer` runs it every ten minutes;
-`journalctl --user -u viptv-desktop-installers` says what it published, refused or
-waits for, and `--dry-run` shows what the next run would do. It refuses an
-installer whose packaged version isn't its commit's
-(`1000 + git rev-list --count`). No job builds an Intel Mac installer, so
-`macos-x64` has no feed.
+`scripts/agents/publish-desktop-installers.sh` takes the native MSI from a
+successful Windows job in `platform-builds.yml` on `main`. It checks the
+artifact digest and matches both the installer name and the build config to the
+commit before updating `windows-x64`. The user timer
+`viptv-desktop-installers.timer` runs every ten minutes. Use `--dry-run` to
+check the candidate without publishing. macOS feeds stay at their last
+published version until a native build qualifies.
 
 ## What each repository needs
 

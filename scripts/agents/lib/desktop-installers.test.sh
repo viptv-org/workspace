@@ -22,7 +22,7 @@ fail() { echo "FAIL: $scene: $*" >&2; sed 's/^/    /' "$tmp/out" >&2; failures=$
 
 export HOME=$tmp/home GIT_CONFIG_GLOBAL=$tmp/gitconfig GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 export FAKE=$tmp/github VIPTV_FAST_DISK_FILE=$tmp/none TMPDIR=$tmp/work K8S_DEV_CONFIG=$tmp/config.env
-unset VIPTV_FAST_DISK RUSTUP_TOOLCHAIN
+unset VIPTV_FAST_DISK RUSTUP_TOOLCHAIN VIPTV_NATIVE_IMAGE_CONTAINER
 org=$tmp/org agents=$tmp/org/scripts/agents state=$tmp/state volume=$tmp/pv
 mkdir -p "$HOME" "$org/scripts" "$tmp/bin" "$TMPDIR"
 git config --global user.name t
@@ -123,16 +123,18 @@ artifact() {
     local run=$1 os=$2 count=$3 short=$4 id=$1${#2} box cfg kind
     box=$(mktemp -d)
     case $os in
-        windows-latest) kind=msi cfg=app/VIPTV/app installer=VIPTV-0.1.${PACKAGED_FILE:-$count}.msi ;;
-        macos-15) kind=dmg cfg=app/VIPTV.app/Contents/app installer=VIPTV-1.0.${PACKAGED_FILE:-$count}.dmg ;;
+        windows-latest)
+            kind=msi cfg=. installer=viptv-desktop-native-windows-x64-0.1.${PACKAGED_FILE:-$count}+$short.msi
+            if [ -n "${LEGACY:-}" ]; then cfg=app/VIPTV/app installer=msi/VIPTV-0.1.$count.msi; fi ;;
+        macos-15) kind=dmg cfg=app/VIPTV.app/Contents/app installer=dmg/VIPTV-1.0.${PACKAGED_FILE:-$count}.dmg ;;
     esac
-    mkdir -p "$box/$cfg" "$box/$kind"
+    mkdir -p "$box/$cfg" "$(dirname "$box/$installer")"
     printf '[JavaOptions]\r\njava-options=-Dviptv.version.code=%s\r\njava-options=-Dviptv.version.name=%s\r\n' \
         "${PACKAGED_CODE:-$((1000 + count))}" "${PACKAGED_NAME:-0.1.$count+$short}" > "$box/$cfg/VIPTV.cfg"
-    { echo "$kind of run $run"; head -c 2000 /dev/urandom; } > "$box/$kind/$installer"
-    echo log > "$box/$kind/jpackage.log"
+    { echo "$kind of run $run"; head -c 2000 /dev/urandom; } > "$box/$installer"
     rm -f "$FAKE/zip-$id"
-    (cd "$box" && zip -qr "$FAKE/zip-$id" . && mv "$FAKE/zip-$id.zip" "$FAKE/zip-$id" 2>/dev/null)
+    python3 -c 'import shutil, sys; shutil.make_archive(sys.argv[1], "zip", sys.argv[2])' "$FAKE/zip-$id" "$box"
+    mv "$FAKE/zip-$id.zip" "$FAKE/zip-$id"
     rm -rf "$box"
     jq -nc --argjson id "$id" --arg name "desktop-$os" --arg digest "sha256:$(sha256sum < "$FAKE/zip-$id" | cut -d' ' -f1)" \
         --argjson size "$(stat -c %s "$FAKE/zip-$id")" \
@@ -184,19 +186,18 @@ served() {
 }
 
 expect() {
-    local windows=none mac=none
+    local windows=none
     [ "$1" = none ] || windows="$((1000 + $1)) 0.1.$1+$(sha_of "$1" | cut -c1-7) msi"
-    [ "$2" = none ] || mac="$((1000 + $2)) 0.1.$2+$(sha_of "$2" | cut -c1-7) dmg"
     [ "$(served windows-x64)" = "$windows" ] || fail "Windows serves '$(served windows-x64)', not '$windows'"
-    [ "$(served macos-arm64)" = "$mac" ] || fail "Mac serves '$(served macos-arm64)', not '$mac'"
+    [ "$(served macos-arm64)" = none ] || fail "Published a JVM-only Mac feed"
 }
 
 lane_1() {
-begin "both ready"
+begin "Windows native and Mac JVM installers"
 build 100 10 success success
 publish
 [ $code = 0 ] || fail "exit $code"
-expect 10 10
+expect 10
 [ "$(cat "$volume/web/updates/android/update.json")" = android ] || fail "the Android feed was lost"
 [ "$(served macos-x64)" = none ] || fail "an Intel Mac feed appeared"
 
@@ -208,16 +209,34 @@ publish
 [ ! -s "$tmp/puts" ] || fail "uploaded without a change"
 [ ! -s "$tmp/out" ] || fail "was not silent"
 
-begin "Mac late"
+begin "a late Mac JVM installer cannot advance the feed"
 build 100 10 success queued
 publish
 [ $code = 0 ] || fail "exit $code"
-expect 10 none
+expect 10
 build 100 10 success success; sed -i 1d "$FAKE/runs"
 : > "$FAKE/calls"
 publish
-expect 10 10
-[ "$(downloads)" = 1 ] || fail "$(downloads) downloads for the late Mac build"
+expect 10
+[ "$(downloads)" = 0 ] || fail "downloaded the late Mac JVM build"
+
+begin "a previously published Mac version stays available"
+mac=$state/web/updates/desktop/macos-arm64
+mkdir -p "$mac"
+printf 'old disk image' > "$mac/viptv-1007.dmg"
+digest=$(sha256sum "$mac/viptv-1007.dmg" | cut -d' ' -f1)
+jq -n --arg digest "$digest" '{version_code:1007,version_name:"0.1.7+abcdef0",kind:"dmg",
+    url:"https://kmp.test.invalid/updates/desktop/macos-arm64/viptv-1007.dmg",sha256:$digest}' > "$mac/update.json"
+build 101 11 success success
+publish
+[ "$code" = 0 ] || fail "exit $code"
+[ "$(served macos-arm64)" = "1007 0.1.7+abcdef0 dmg" ] || fail "lost the existing Mac feed"
+
+begin "Windows JVM release"
+LEGACY=1 build 100 10 success success
+publish
+[ "$code" = 1 ] || fail "accepted a JVM installer"
+expect none
 
 begin "one failed"
 build 100 10 success success
@@ -225,10 +244,10 @@ publish
 build 101 11 success failure
 publish
 [ $code = 0 ] || fail "exit $code"
-expect 11 10
+expect 11
 build 102 12 cancelled success
 publish
-expect 11 12
+expect 11
 }
 
 lane_2() {
@@ -236,13 +255,13 @@ begin "older run finishing after a newer one"
 build 101 11 success success
 build 100 10 in_progress in_progress
 publish
-expect 11 11
+expect 11
 rm "$FAKE/artifacts-100"; sed -i '$d' "$FAKE/runs"
 build 100 10 success success
 : > "$FAKE/calls"
 publish
 [ $code = 0 ] || fail "exit $code"
-expect 11 11
+expect 11
 [ "$(downloads)" = 0 ] || fail "downloaded an older version"
 
 begin "newest build of several"
@@ -250,8 +269,8 @@ build 100 10 success success
 build 102 12 success success
 build 101 11 success success
 publish
-expect 12 12
-[ "$(downloads)" = 2 ] || fail "$(downloads) downloads for two feeds"
+expect 12
+[ "$(downloads)" = 1 ] || fail "$(downloads) downloads for the Windows feed"
 
 for how in 1 0; do
     begin "download failing half way, gh exit $how"
@@ -261,11 +280,11 @@ for how in 1 0; do
     echo $how > "$FAKE/cut-10114"
     publish
     [ $code = 1 ] || fail "exit $code"
-    expect 10 11
+    expect 10
     rm "$FAKE/cut-10114"
     publish
     [ $code = 0 ] || fail "exit $code after the retry"
-    expect 11 11
+    expect 11
 done
 }
 
@@ -275,27 +294,27 @@ build 100 10 success success
 touch "$FAKE/down"
 publish
 [ $code = 1 ] || fail "exit $code"
-expect none none
+expect none
 
 begin "only push runs on main"
 build 100 10 success success
 build 101 11 success success workflow_dispatch
 build 102 12 success success push experiment/kmp-v2
 publish
-expect 10 10
+expect 10
 
 begin "commit the clone has not fetched"
 build 100 22 success success
 publish
 [ $code = 0 ] || fail "exit $code"
-expect 22 22
+expect 22
 
 begin "installer version is not its commit's"
 build 100 9 success success
 build 101 10 success success push main 1
 publish
 [ $code = 1 ] || fail "exit $code"
-expect none none
+expect none
 grep -q 'windows-x64: refused .*1001.*1010' "$tmp/out" || fail "did not say which versions differ"
 : > "$FAKE/calls"
 publish
@@ -303,7 +322,7 @@ publish
 [ "$(downloads)" = 0 ] || fail "downloaded a refused build again"
 build 102 11 success success
 publish
-expect 11 11
+expect 11
 
 for field in PACKAGED_CODE=1001 PACKAGED_NAME=0.1.1+$(sha_of 10 | cut -c1-7) PACKAGED_NAME=0.1.10+0000000 PACKAGED_NAME=0.1.10 PACKAGED_FILE=1; do
     begin "only $field is wrong"
@@ -312,7 +331,7 @@ for field in PACKAGED_CODE=1001 PACKAGED_NAME=0.1.1+$(sha_of 10 | cut -c1-7) PAC
     unset "${field%%=*}"
     publish
     [ $code = 1 ] || fail "exit $code"
-    expect none none
+    expect none
 done
 
 begin "artifact expired or without a digest"
@@ -322,7 +341,7 @@ sed -i 's/"expired":false/"expired":true/' "$FAKE/artifacts-100"
 sed -i 's/"digest":"[^"]*"/"digest":null/' "$FAKE/artifacts-101"
 publish
 [ $code = 0 ] || fail "exit $code"
-expect none none
+expect none
 [ "$(downloads)" = 0 ] || fail "downloaded an artifact it can't check"
 
 begin "artifact that is no zip"
@@ -335,7 +354,7 @@ publish
 publish
 [ $code = 0 ] || fail "exit $code for the same artifact"
 [ "$(downloads)" = 0 ] || fail "downloaded it again"
-expect none none
+expect none
 }
 
 lane_4() {
@@ -343,19 +362,17 @@ begin "pruning"
 for n in 10 11 12; do build "1$n" "$n" success success; publish; done
 [ "$(ls "$volume/web/updates/desktop/windows-x64" | tr '\n' ' ')" = "update.json viptv-1011.msi viptv-1012.msi " ] ||
     fail "Windows keeps $(ls "$volume/web/updates/desktop/windows-x64" | tr '\n' ' ')"
-[ "$(ls "$volume/web/updates/desktop/macos-arm64" | tr '\n' ' ')" = "update.json viptv-1011.dmg viptv-1012.dmg " ] ||
-    fail "Mac keeps $(ls "$volume/web/updates/desktop/macos-arm64" | tr '\n' ' ')"
 
 begin "upload failing"
 build 100 10 success success
 touch "$tmp/put-fails"
 publish
 [ $code = 1 ] || fail "exit $code"
-expect none none
+expect none
 rm "$tmp/put-fails"
 publish
 [ $code = 0 ] || fail "exit $code after the retry"
-expect 10 10
+expect 10
 
 begin "two copies at once"
 build 100 10 success success
@@ -363,8 +380,8 @@ FAKE_DOWNLOAD_SECONDS=0.5 "$agents/publish-desktop-installers.sh" > "$tmp/one" 2
 FAKE_DOWNLOAD_SECONDS=0.5 "$agents/publish-desktop-installers.sh" > "$tmp/two" 2>&1 & two=$!
 wait $one || fail "the first copy failed: $(cat "$tmp/one")"
 wait $two || fail "the second copy failed: $(cat "$tmp/two")"
-expect 10 10
-[ "$(downloads)" = 2 ] || fail "$(downloads) downloads for two feeds"
+expect 10
+[ "$(downloads)" = 1 ] || fail "$(downloads) downloads for the Windows feed"
 
 begin "newer version published during the download"
 build 100 10 success failure
@@ -382,38 +399,67 @@ until [ -e "$tmp/staging" ]; do sleep 0.05; done
 publish
 wait $holder
 [ "$(cat "$tmp/while-staging")" = none ] || fail "published while the web root was being staged"
-expect 10 10
+expect 10
 
 begin "dry run"
 build 100 10 success success
 build 101 11 success queued
 publish --dry-run
 [ $code = 0 ] || fail "exit $code"
-expect none none
+expect none
 [ "$(find "$state" -type f | wc -l)" = 1 ] || fail "changed the state directory: $(find "$state" -type f)"
 grep -q 'windows-x64: would publish 0.1.11+' "$tmp/out" || fail "did not name the Windows build"
-grep -q 'macos-arm64: would publish 0.1.10+' "$tmp/out" || fail "did not name the Mac build"
 ! grep -q test.invalid "$tmp/out" || fail "printed the server's address"
 
-begin "Linux image"
+begin "Linux native image"
 checkout=$tmp/checkout
 git clone -q "$tmp/app.git" "$checkout"
-cat > "$checkout/gradlew" <<'SH'
+cat > "$checkout/tools/build_linux_mpv_runtime.py" <<'PY'
+import pathlib, sys
+if '--print-cache-key' in sys.argv:
+    print('linux-mpv-runtime-test')
+else:
+    out = pathlib.Path(sys.argv[sys.argv.index('--output') + 1])
+    out.mkdir()
+    (out / 'manifest.json').write_text('{}')
+PY
+printf 'import sys\n' > "$checkout/tools/verify_linux_mpv_runtime.py"
+cat > "$checkout/tools/verify_desktop.py" <<'PY'
+import os, sys
+sys.exit(int(os.getenv("VERIFY_FAIL", "0")))
+PY
+jdk=$state/portable/graalvm-25.0.4-linux-x64-76007c309f82
+mkdir -p "$jdk/bin" "$jdk/lib"
+printf '#!/bin/sh\n' > "$jdk/bin/native-image"
+chmod +x "$jdk/bin/native-image"
+printf 'GRAALVM_VERSION="25.0.4"\n' > "$jdk/release"
+printf 'AWT' > "$jdk/lib/libjawt.so"
+cat > "$checkout/tools/build_desktop_native_image.sh" <<'SH'
 #!/usr/bin/env bash
+set -eu
+test "$VIPTV_NATIVE_IMAGE_CONTAINER" = baseline
+test -x "$GRAALVM_HOME/bin/native-image"
+test -d "$VIPTV_MPV_RUNTIME_DIR"
 printf '%s\n' "$@" > gradle-args
-image=composeApp/build/compose/binaries/main/app/VIPTV
+image=composeApp/build/native-image
 mkdir -p "$image/bin" "$image/lib/app"
 printf '#!/bin/sh\n' > "$image/bin/VIPTV" && chmod +x "$image/bin/VIPTV"
-printf 'java-options=-Dviptv.version.code=1022\njava-options=-Dviptv.version.name=0.1.22+abcdef0\n' > "$image/lib/app/VIPTV.cfg"
+printf '[JavaOptions]\njava-options=-Dviptv.version.code=1022\njava-options=-Dviptv.version.name=0.1.22+%s\n' "$(git rev-parse --short=7 HEAD)" > "$image/lib/app/VIPTV.cfg"
 SH
-chmod +x "$checkout/gradlew"
+VERIFY_FAIL=1 "$agents/publish-desktop-update.sh" "$checkout" > "$tmp/out" 2>&1 && fail "an unverified app passed"
+[ "$(served linux-x64)" = none ] || fail "published a failed build"
 "$agents/publish-desktop-update.sh" "$checkout" > "$tmp/out" 2>&1 || fail "exit $?"
-[ "$(served linux-x64)" = "1022 0.1.22+abcdef0 archive" ] || fail "Linux serves '$(served linux-x64)'"
+[ "$(served linux-x64)" = "1022 0.1.22+$(sha_of 22 | cut -c1-7) archive" ] || fail "Linux serves '$(served linux-x64)'"
 grep -Eq '^-Pviptv\.updateFallback=https://[^/{]+/updates/desktop/\{slug\}/update\.json$' "$checkout/gradle-args" ||
     fail "the build got no update address of its own"
 tail -1 "$tmp/out" | grep -q '^published ' || fail "the last line does not name the published build"
+rm "$state/web/updates/desktop/linux-x64/update.json"
 touch "$tmp/put-fails"
 "$agents/publish-desktop-update.sh" "$checkout" > "$tmp/out" 2>&1 && fail "a failed upload passed"
+rm "$tmp/put-fails"
+echo '{"version_code":1023}' > "$state/web/updates/desktop/linux-x64/update.json"
+"$agents/publish-desktop-update.sh" "$checkout" > "$tmp/out" 2>&1 || fail "an older build failed"
+[ "$(jq .version_code "$state/web/updates/desktop/linux-x64/update.json")" = 1023 ] || fail "Linux feed went backwards"
 }
 
 "lane_$1"

@@ -1,55 +1,40 @@
 #!/usr/bin/env bash
-# Build the Linux x64 desktop app image of an app checkout and publish it as the dev
-# instance's desktop update feed, <web root>/updates/desktop/linux-x64/ (app docs/APP_UPDATES.md).
-#
-#   publish-desktop-update.sh <app checkout>
-#
-# Reads KMP_STATE and KMP_HOSTNAME from K8S_DEV_CONFIG (default <org>/.kmp-dev/config.env).
-# Exits 0 without publishing when the checkout predates the desktop updater.
-#
-# An app checkout that has tools/build_linux_mpv_runtime.py packages the portable
-# libmpv runtime and the pinned Temurin JDK cached under $KMP_STATE/portable
-# (VIPTV_PORTABLE_STORE), and runs tools/verify_desktop.py on the image before it
-# publishes anything. Runs inside the caller's heavy.sh slot and takes none itself.
+# publish-desktop-update.sh <app checkout> runs inside its caller's heavy.sh slot.
 set -euo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/lib/root.sh"
 app=$(cd -- "${1:?usage: publish-desktop-update.sh <app checkout>}" && pwd)
 . "$here/lib/desktop-feed.sh"
+. "$here/lib/portable-runtime.sh"
 tool=$app/tools/publish_desktop_update.py
-[ -f "$tool" ] || { echo "no $tool: this app commit has no desktop updater; nothing published"; exit 0; }
+builder=$app/tools/build_desktop_native_image.sh
+[ -f "$builder" ] && [ -f "$tool" ] || { echo "no native desktop release tools; nothing published" >&2; exit 1; }
+[ "$(git -C "$app" rev-parse --is-shallow-repository)" = false ] || { echo "full app history required" >&2; exit 1; }
 
-export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-1.98.0} LC_ALL=C
-if [ -f "$app/tools/build_linux_mpv_runtime.py" ]; then
-    . "$here/lib/portable-runtime.sh"
-    store=${VIPTV_PORTABLE_STORE:-$KMP_STATE/portable}
-    runtime=$(portable_runtime_mpv "$app" "$store") || exit 1
-    jdk=$(portable_runtime_jdk "$store") || exit 1
-    export VIPTV_MPV_RUNTIME_DIR=$runtime JAVA_HOME=$jdk
-    portable=1
-else
-    export JAVA_HOME=${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}
-    portable=
-fi
+export RUSTUP_TOOLCHAIN=1.98.0 LC_ALL=C JAVA_HOME=${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}
+store=${VIPTV_PORTABLE_STORE:-$KMP_STATE/portable}
+VIPTV_MPV_RUNTIME_DIR=$(portable_runtime_mpv "$app" "$store")
+GRAALVM_HOME=$(portable_runtime_graalvm "$store")
+export VIPTV_MPV_RUNTIME_DIR GRAALVM_HOME
+export VIPTV_NATIVE_IMAGE_CONTAINER=${VIPTV_NATIVE_IMAGE_CONTAINER:-baseline}
 
-(cd "$app" && ./gradlew --max-workers=1 -Dorg.gradle.daemon.idletimeout=900000 \
-    "-Pviptv.updateFallback=https://$KMP_HOSTNAME/updates/desktop/{slug}/update.json" :composeApp:createDistributable)
-image=$app/composeApp/build/compose/binaries/main/app/VIPTV
-launcher=$image/bin/VIPTV
-if [ ! -x "$launcher" ]; then
-    image=$app/composeApp/build/compose/binaries/main/app/VIPTV-Experiment
-    launcher=$image/bin/VIPTV-Experiment
-fi
-[ -x "$launcher" ] || { echo "no app image at $image" >&2; exit 1; }
-
-if [ -n "$portable" ]; then
-    portable_runtime_check_image_jdk "$image" "$JAVA_HOME" || exit 1
-    python3 "$app/tools/verify_desktop.py" --image "$image" || {
-        echo "the app image at $image failed verification: nothing published" >&2
-        exit 1
-    }
-fi
+count=$(git -C "$app" rev-list --count HEAD)
+code=$((1000 + count))
+sha=$(git -C "$app" rev-parse --short=7 HEAD)
+(cd "$app" && bash "$builder" "-Pviptv.updateFallback=https://$KMP_HOSTNAME/updates/desktop/{slug}/update.json")
+image=$app/composeApp/build/native-image
+config=$image/lib/app/VIPTV.cfg
+[ -x "$image/bin/VIPTV" ] && grep -Fxq "java-options=-Dviptv.version.code=$code" "$config" &&
+    grep -Fxq "java-options=-Dviptv.version.name=0.1.$count+$sha" "$config" ||
+    { echo "native image is missing or does not match $sha" >&2; exit 1; }
+python3 "$app/tools/verify_desktop.py" --image "$image"
 
 desktop_feed_lock
+published=$(desktop_feed_code linux-x64)
+if [ "$published" -ge "$code" ]; then
+    if desktop_feed_unsent; then desktop_feed_send; fi
+    echo "linux-x64: keeping $published"
+    exit 0
+fi
 desktop_feed_publish "$tool" "$image" linux-x64
-echo "published $(git -C "$app" rev-parse --short HEAD) to https://$KMP_HOSTNAME/updates/desktop/linux-x64/update.json"
+echo "published $sha to https://$KMP_HOSTNAME/updates/desktop/linux-x64/update.json"

@@ -2,7 +2,7 @@
 # Checks lib/portable-runtime.sh: a runtime is built and verified once and then
 # reused from the store, a failed verification stores nothing, a corrupt entry is
 # rebuilt, the store keeps only the newest PORTABLE_RUNTIME_KEEP, two runs at once
-# build once, and the packaged image must carry the portable JDK's release fields.
+# build once, and the cached GraalVM must include Native Image and AWT.
 set -uo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -87,26 +87,19 @@ wait "$one" "$two"
 [ "$(cat "$tmp/builds-parallel")" = 1 ] || fail "two runs at once built $(cat "$tmp/builds-parallel") times"
 [ "$(cat "$tmp/one")" = "$(cat "$tmp/two")" ] || fail "two runs at once printed different runtimes"
 
-jdk=$store/jdk-temurin-21.0.13.1_2-linux-x64-bb8a93f9ae6e
-mkdir -p "$jdk/bin" "$jdk/jmods"
-printf '#!/bin/sh\n' > "$jdk/bin/java"; printf '#!/bin/sh\n' > "$jdk/bin/jpackage"
-chmod +x "$jdk/bin/java" "$jdk/bin/jpackage"
-touch "$jdk/jmods/java.base.jmod"
-printf 'IMPLEMENTOR="Eclipse Adoptium"\nJAVA_VERSION="21.0.13.1"\nJAVA_RUNTIME_VERSION="21.0.13.1+2-LTS"\n' > "$jdk/release"
-[ "$(portable_runtime_jdk "$store")" = "$jdk" ] || fail "a stored JDK was not reused"
-rm "$jdk/jmods/java.base.jmod"
-_portable_verify_jdk "$jdk" && fail "a JDK without jmods passed verification"
-printf 'IMPLEMENTOR="Ubuntu"\nJAVA_VERSION="21.0.13.1"\nJAVA_RUNTIME_VERSION="21.0.13.1+2-LTS"\n' > "$jdk/release"
-touch "$jdk/jmods/java.base.jmod"
-_portable_verify_jdk "$jdk" && fail "another vendor's JDK passed verification"
-
-image=$tmp/image
-mkdir -p "$jdk/lib/server" "$image/lib/runtime/lib/server"
-printf 'temurin libjvm' > "$jdk/lib/server/libjvm.so"
-cp "$jdk/lib/server/libjvm.so" "$image/lib/runtime/lib/server/libjvm.so"
-portable_runtime_check_image_jdk "$image" "$jdk" || fail "the packaged portable JDK was rejected"
-printf 'host libjvm' > "$image/lib/runtime/lib/server/libjvm.so"
-portable_runtime_check_image_jdk "$image" "$jdk" 2>/dev/null && fail "another JDK's libjvm.so in the image was accepted"
+_portable_download() { echo "unexpected download" >&2; return 1; }
+jdk=$store/graalvm-25.0.4-linux-x64-76007c309f82
+mkdir -p "$jdk/bin" "$jdk/lib"
+printf '#!/bin/sh\n' > "$jdk/bin/native-image"
+chmod +x "$jdk/bin/native-image"
+printf 'GRAALVM_VERSION="25.0.4"\n' > "$jdk/release"
+printf 'AWT' > "$jdk/lib/libjawt.so"
+[ "$(portable_runtime_graalvm "$store")" = "$jdk" ] || fail "a stored GraalVM was not reused"
+rm "$jdk/lib/libjawt.so"
+_portable_verify_graalvm "$jdk" && fail "a JDK without AWT passed verification"
+printf 'AWT' > "$jdk/lib/libjawt.so"
+printf 'GRAALVM_VERSION="24.0.2"\n' > "$jdk/release"
+_portable_verify_graalvm "$jdk" && fail "a different GraalVM version passed verification"
 
 [ "$failures" = 0 ] && echo "portable-runtime.sh: all checks passed"
 exit "$failures"
