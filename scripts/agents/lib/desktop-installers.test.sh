@@ -22,7 +22,7 @@ fail() { echo "FAIL: $scene: $*" >&2; sed 's/^/    /' "$tmp/out" >&2; failures=$
 
 export HOME=$tmp/home GIT_CONFIG_GLOBAL=$tmp/gitconfig GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 export FAKE=$tmp/github VIPTV_FAST_DISK_FILE=$tmp/none TMPDIR=$tmp/work K8S_DEV_CONFIG=$tmp/config.env
-unset VIPTV_FAST_DISK RUSTUP_TOOLCHAIN
+unset VIPTV_FAST_DISK RUSTUP_TOOLCHAIN VIPTV_NATIVE_IMAGE_CONTAINER
 org=$tmp/org agents=$tmp/org/scripts/agents state=$tmp/state volume=$tmp/pv
 mkdir -p "$HOME" "$org/scripts" "$tmp/bin" "$TMPDIR"
 git config --global user.name t
@@ -437,6 +437,7 @@ printf 'AWT' > "$jdk/lib/libjawt.so"
 cat > "$checkout/tools/build_desktop_native_image.sh" <<'SH'
 #!/usr/bin/env bash
 set -eu
+test "$VIPTV_NATIVE_IMAGE_CONTAINER" = baseline
 test -x "$GRAALVM_HOME/bin/native-image"
 test -d "$VIPTV_MPV_RUNTIME_DIR"
 printf '%s\n' "$@" > gradle-args

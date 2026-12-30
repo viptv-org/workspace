@@ -102,8 +102,9 @@ natives `native-prep` uploads. The runner image supplies `libGL.so.1`.
 ### Desktop updates
 
 The app gate calls `scripts/agents/publish-desktop-update.sh` in its build slot.
-Gradle needs JDK 21. GraalVM Native Image needs a baseline x86-64 compiler and
-linker, zlib development headers and about 8 GiB of available memory. The gate
+Gradle needs JDK 21. GraalVM Native Image uses the app's baseline Linux x64
+compiler container and about 8 GiB of available memory. Docker must be
+available to the gate. The gate
 caches the portable mpv runtime and checksum-pinned GraalVM under
 `$KMP_STATE/portable` (`VIPTV_PORTABLE_STORE` overrides it). It verifies the
 native launcher, version, engine, torrent worker and playback before publishing

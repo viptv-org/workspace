@@ -16,6 +16,7 @@ store=${VIPTV_PORTABLE_STORE:-$KMP_STATE/portable}
 VIPTV_MPV_RUNTIME_DIR=$(portable_runtime_mpv "$app" "$store")
 GRAALVM_HOME=$(portable_runtime_graalvm "$store")
 export VIPTV_MPV_RUNTIME_DIR GRAALVM_HOME
+export VIPTV_NATIVE_IMAGE_CONTAINER=${VIPTV_NATIVE_IMAGE_CONTAINER:-baseline}
 
 count=$(git -C "$app" rev-list --count HEAD)
 code=$((1000 + count))
